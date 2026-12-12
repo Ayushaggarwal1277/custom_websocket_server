@@ -1,4 +1,5 @@
 import { createServer, type Server, type Socket } from 'node:net';
+import { checkUpgrade, rejectionResponse, type RejectionCode } from './handshake.ts';
 import { parseHttpRequest, type HttpRequest } from './http-request.ts';
 
 export interface ServerOptions {
@@ -15,6 +16,11 @@ function handleConnection(socket: Socket, log: ServerOptions['log']): void {
   // Without this listener, a client that drops its connection would crash the server.
   socket.on('error', (error) => log(`connection error: ${error.message}`));
 
+  const refuse = (code: RejectionCode, reason: string): void => {
+    log(`refused with ${code}: ${reason}`);
+    socket.end(rejectionResponse(code, reason));
+  };
+
   // TCP is a stream, so the request may arrive in any number of pieces.
   const onData = (chunk: Buffer): void => {
     received = Buffer.concat([received, chunk]);
@@ -23,8 +29,18 @@ function handleConnection(socket: Socket, log: ServerOptions['log']): void {
     if (result.status === 'incomplete') return;
     socket.off('data', onData);
 
-    log(result.status === 'complete' ? describeRequest(result.request) : 'malformed request');
-    // Step 1 only reads requests. Steps 2 and 3 will reply here instead of hanging up.
+    if (result.status === 'malformed') {
+      refuse(400, 'The request is not valid HTTP');
+      return;
+    }
+    log(describeRequest(result.request));
+
+    const upgrade = checkUpgrade(result.request);
+    if (upgrade.status === 'rejected') {
+      refuse(upgrade.code, upgrade.reason);
+      return;
+    }
+    // Step 3 will complete the handshake here instead of hanging up.
     socket.end();
   };
   socket.on('data', onData);

@@ -49,14 +49,45 @@ describe('server', { timeout: 5_000 }, () => {
     assert.match(logged.join('\n'), /upgrade: websocket/);
   });
 
-  test('closes the connection on a malformed request', async (t) => {
-    const { port, logged } = await startServer(t);
+  test('answers a plain HTTP request with 400 and closes', async (t) => {
+    const { port } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write('GET / HTTP/1.1\r\nHost: localhost\r\n\r\n');
+
+    assert.match(await text(socket), /^HTTP\/1\.1 400 Bad Request\r\n/);
+  });
+
+  test('answers an unsupported version with 426 and the version it speaks', async (t) => {
+    const { port } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(
+      'GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+        'Sec-WebSocket-Version: 8\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n',
+    );
+    const reply = await text(socket);
+
+    assert.match(reply, /^HTTP\/1\.1 426 Upgrade Required\r\n/);
+    assert.match(reply, /\r\nSec-WebSocket-Version: 13\r\n/);
+  });
+
+  test('answers a malformed request with 400', async (t) => {
+    const { port } = await startServer(t);
     const socket = await openSocket(t, port);
 
     socket.write('nonsense\r\n\r\n');
-    await text(socket);
 
-    assert.match(logged.join('\n'), /malformed/i);
+    assert.match(await text(socket), /^HTTP\/1\.1 400 Bad Request\r\n/);
+  });
+
+  test('delivers the 400 even when the client keeps sending an oversized request', async (t) => {
+    const { port } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write('GET / HTTP/1.1\r\nX: ' + 'a'.repeat(1_000_000));
+
+    assert.match(await text(socket), /^HTTP\/1\.1 400 Bad Request\r\n/);
   });
 
   test('keeps serving after a client disconnects abruptly', async (t) => {
