@@ -1,9 +1,13 @@
+import { createHash } from 'node:crypto';
 import type { HttpRequest } from './http-request.ts';
 
 const SUPPORTED_VERSION = '13';
 
 /** Base64 for exactly 16 bytes: 22 characters and two of padding. */
 const KEY_FORMAT = /^[A-Za-z0-9+/]{22}==$/;
+
+/** Fixed by RFC 6455 section 1.3, so that only a server that knows WebSocket can answer correctly. */
+const HANDSHAKE_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
 const REASON_PHRASES = {
   400: 'Bad Request',
@@ -35,6 +39,20 @@ export function checkUpgrade({ method, version, headers }: HttpRequest): Upgrade
   }
 
   return { status: 'accepted', key };
+}
+
+/** Builds the HTTP reply that completes the handshake. Everything after it is WebSocket frames. */
+export function acceptanceResponse(key: string): string {
+  const accept = createHash('sha1').update(key + HANDSHAKE_GUID).digest('base64');
+
+  return [
+    'HTTP/1.1 101 Switching Protocols',
+    'Upgrade: websocket',
+    'Connection: Upgrade',
+    `Sec-WebSocket-Accept: ${accept}`,
+    '',
+    '',
+  ].join('\r\n');
 }
 
 /** Builds the HTTP reply that turns a client away. */

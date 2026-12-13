@@ -49,6 +49,27 @@ describe('server', { timeout: 5_000 }, () => {
     assert.match(logged.join('\n'), /upgrade: websocket/);
   });
 
+  test('completes the handshake and leaves the connection open', async (t) => {
+    const { port } = await startServer(t);
+    const socket = await openSocket(t, port);
+    let reply = '';
+    let ended = false;
+    socket.on('data', (chunk) => (reply += chunk));
+    socket.on('end', () => (ended = true));
+
+    socket.write(
+      'GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+        'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    assert.match(reply, /^HTTP\/1\.1 101 Switching Protocols\r\n/);
+    assert.match(reply, /\r\nUpgrade: websocket\r\n/);
+    assert.match(reply, /\r\nConnection: Upgrade\r\n/);
+    assert.match(reply, /\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK\+xOo=\r\n/);
+    assert.equal(ended, false);
+  });
+
   test('answers a plain HTTP request with 400 and closes', async (t) => {
     const { port } = await startServer(t);
     const socket = await openSocket(t, port);

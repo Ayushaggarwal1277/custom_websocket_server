@@ -1,5 +1,5 @@
 import { createServer, type Server, type Socket } from 'node:net';
-import { checkUpgrade, rejectionResponse, type RejectionCode } from './handshake.ts';
+import { acceptanceResponse, checkUpgrade, rejectionResponse, type RejectionCode } from './handshake.ts';
 import { parseHttpRequest, type HttpRequest } from './http-request.ts';
 
 export interface ServerOptions {
@@ -40,8 +40,9 @@ function handleConnection(socket: Socket, log: ServerOptions['log']): void {
       refuse(upgrade.code, upgrade.reason);
       return;
     }
-    // Step 3 will complete the handshake here instead of hanging up.
-    socket.end();
+    socket.write(acceptanceResponse(upgrade.key));
+    log('handshake complete');
+    // Step 4 will read frames here, starting with any bytes in `result.rest`.
   };
   socket.on('data', onData);
 }

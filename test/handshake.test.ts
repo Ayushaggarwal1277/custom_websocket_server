@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { checkUpgrade } from '../src/handshake.ts';
+import { acceptanceResponse, checkUpgrade } from '../src/handshake.ts';
 import type { HttpRequest } from '../src/http-request.ts';
 
 const KEY = 'dGhlIHNhbXBsZSBub25jZQ==';
@@ -66,4 +66,16 @@ describe('checkUpgrade', () => {
       assert.equal(result.status === 'rejected' ? result.code : result.status, code);
     });
   }
+});
+
+describe('acceptanceResponse', () => {
+  test('proves it read the key, using the example from RFC 6455 section 1.3', () => {
+    assert.match(acceptanceResponse(KEY), /\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK\+xOo=\r\n/);
+  });
+
+  test('ends at the blank line, because any byte after it would be read as a frame', () => {
+    const response = acceptanceResponse(KEY);
+
+    assert.equal(response.indexOf('\r\n\r\n'), response.length - 4);
+  });
 });
