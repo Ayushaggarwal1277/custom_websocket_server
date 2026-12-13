@@ -111,3 +111,25 @@ byte 2:  0x85 = 1 0000101     MASK=1, length=5
 **Not done yet:** We don't read the payload, so we can't tell where the next frame starts. The server ignores everything after the first header until Step 5.
 
 **Where:** `src/frame.ts`, and `readFrames` in `src/server.ts`
+
+## Step 5: Read complete frames and unmask them
+
+**The need:** After Step 4 the server knew how long a message was, but not what it said. It also stopped after one frame, because it couldn't tell where the next one started. To hold a conversation, it has to read every frame in full, however TCP splits them up.
+
+**What we did:** We wrote `parseClientFrame`, which waits for a whole frame, unmasks the payload and returns any bytes left over. The server calls it in a loop, so it reads every frame on the connection and logs the payload. It closes the connection if a frame is unmasked, is too large or has an invalid length.
+
+```
+[header: 2-10 bytes] [masking key: 4 bytes] [masked payload] [next frame ...]
+```
+
+**Why we did it this way:**
+- One TCP chunk can hold part of a frame, one frame, or one and a bit. We keep the bytes in `received`, take off one complete frame at a time, and stop when only part of one is left.
+- To unmask, we XOR each payload byte with the key byte at position `i % 4`. XOR undoes itself: the client did `H ^ key` to mask, so doing `^ key` again gives `H` back.
+- Masking is not encryption, because the key is sent in the same frame. It stops a malicious web page from choosing the exact bytes sent over the network, which could trick old proxies that mistake them for HTTP.
+- The RFC says client frames must be masked, so we close the connection if one isn't. We check this as soon as the header arrives, without waiting for the payload.
+- We refuse payloads over 16 MiB. Otherwise a client could claim a huge length and make us store bytes until memory runs out. The limit is our choice, not the RFC's.
+- We escape the payload before logging it, so a client can't send control codes to our terminal.
+
+**Not done yet:** We close the TCP connection without sending a close frame, so the client isn't told why. Step 10 adds the proper status codes, such as 1002. The server also doesn't reply to messages until Step 6.
+
+**Where:** `parseClientFrame` in `src/frame.ts`, and `readFrames` in `src/server.ts`
