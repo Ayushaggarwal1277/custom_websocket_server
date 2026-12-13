@@ -22,6 +22,14 @@ async function openSocket(t: TestContext, port: number) {
   return socket;
 }
 
+const UPGRADE_REQUEST =
+  'GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+  'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n';
+
+/** The masked "Hello" text frame from RFC 6455 section 5.7. */
+const HELLO_FRAME = Buffer.from('818537fa213d7f9f4d5158', 'hex');
+const HELLO_HEADER = 'frame: FIN=1 RSV=000 opcode=0x1 MASK=1 length=5';
+
 describe('server', { timeout: 5_000 }, () => {
   test('logs the request a client sends', async (t) => {
     const { port, logged } = await startServer(t);
@@ -57,10 +65,7 @@ describe('server', { timeout: 5_000 }, () => {
     socket.on('data', (chunk) => (reply += chunk));
     socket.on('end', () => (ended = true));
 
-    socket.write(
-      'GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
-        'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n',
-    );
+    socket.write(UPGRADE_REQUEST);
     await new Promise((resolve) => setTimeout(resolve, 50));
 
     assert.match(reply, /^HTTP\/1\.1 101 Switching Protocols\r\n/);
@@ -68,6 +73,54 @@ describe('server', { timeout: 5_000 }, () => {
     assert.match(reply, /\r\nConnection: Upgrade\r\n/);
     assert.match(reply, /\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK\+xOo=\r\n/);
     assert.equal(ended, false);
+  });
+
+  test('logs the header of a frame sent after the handshake', async (t) => {
+    const { port, logged } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    socket.write(HELLO_FRAME);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    assert.equal(logged.at(-1), HELLO_HEADER);
+  });
+
+  test('reads a frame that arrives together with the request', async (t) => {
+    const { port, logged } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(Buffer.concat([Buffer.from(UPGRADE_REQUEST), HELLO_FRAME]));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    assert.equal(logged.at(-1), HELLO_HEADER);
+  });
+
+  test('reads a frame header that arrives in several pieces', async (t) => {
+    const { port, logged } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    for (const piece of ['02', 'fe', '01', '00']) {
+      socket.write(Buffer.from(piece, 'hex'));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    assert.equal(logged.at(-1), 'frame: FIN=0 RSV=000 opcode=0x2 MASK=1 length=256');
+  });
+
+  test('closes the connection when a frame header is malformed', async (t) => {
+    const { port } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    socket.write(Buffer.from('82ff8000000000000000', 'hex'));
+
+    assert.equal(await text(socket), '');
   });
 
   test('answers a plain HTTP request with 400 and closes', async (t) => {
