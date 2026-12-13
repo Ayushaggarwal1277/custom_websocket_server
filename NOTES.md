@@ -20,3 +20,94 @@ The purpose of the 'data' event listener in this code snippet is to handle incom
 - If the request is complete or malformed, it logs the result and removes the 'data' event listener using `socket.off('data', onData)`. This prevents further processing of incoming data for that particular connection, as the server has already handled the request.
 
 In summary, `socket.on` is used to listen for incoming data, while `socket.off` is used to stop listening once the request has been fully processed.
+
+## What does `onData(early)` do in `src/server.ts`?
+
+It handles frame bytes that arrived in the same chunk as the upgrade request.
+
+TCP doesn't keep messages apart, so the request and the client's first frame can arrive together:
+
+```
+GET / HTTP/1.1 ... \r\n\r\n | 81 85 37 fa 21 3d ...
+        the request         | early: the first frame
+```
+
+The HTTP parser returns the extra bytes as `rest`, and `readFrames` receives them as `early`. Node has already delivered those bytes, so it won't fire another `data` event for them. We call `onData` ourselves, as if they had just arrived. Without this call, the frame would be lost.
+
+- **Usually `early` is empty**, because clients normally wait for the 101 reply. The parser then returns `incomplete` and nothing happens.
+- **`socket.on` comes before `onData(early)`** because `onData` may call `socket.off`. In the other order, `off` would run before there was a listener to remove, and `on` would then add one that should be gone.
+
+## How does `parseFrameHeader` work in `src/frame.ts`?
+
+Example: the "Hello" frame, `81 85 37 fa 21 3d ...`
+
+1. **Wait for 2 bytes.** Every header has at least 2. With fewer, return `incomplete`, and the server tries again when more bytes arrive.
+2. **Read the 7 bit length.** `second & 0b0111_1111` drops the MASK bit and keeps the length: `0x85` gives 5.
+3. **Read the longer length, if there is one.** 126 means the real length is in the next 2 bytes, and 127 means it is in the next 8. `size` is the length of the header itself: 2, 4 or 10 bytes. `BE` in `readUInt16BE` means big-endian, where the most significant byte comes first.
+4. **Refuse lengths that are too big.** Above 2^53 - 1, a JavaScript number is no longer exact, so return `malformed`.
+5. **Pick out the other values.** `&` keeps only the bits we want, and `>> 4` moves the RSV bits to the right so they read as a number from 0 to 7.
+6. **Return the header and `rest`.** `data.subarray(size)` is everything after the header: the masking key, if there is one, and then the payload.
+
+# Step summaries
+
+## Step 1: Read the HTTP upgrade request
+
+**The need:** A browser can't open a WebSocket directly. It first sends an HTTP request asking to switch protocols. Until the server can read that request, it doesn't know what the client wants and no connection can start.
+
+**What we did:** The server listens on port 9001 (change it with `--port`). It reads the client's HTTP request, parses the method, path and headers, and logs them.
+
+**Why we did it this way:**
+- TCP is a stream, so one request can arrive in several chunks. We add each chunk to a buffer and parse again until we find the blank line (`\r\n\r\n`) that ends the headers.
+- Header names are case-insensitive, so we store them in lower case. `Upgrade` and `UPGRADE` are then the same key.
+- We refuse requests over 16 KiB, so a client can't fill our memory with a request that never ends.
+
+**Where:** `src/http-request.ts`, `src/server.ts`, `src/port.ts`
+
+## Step 2: Refuse bad upgrade requests
+
+**The need:** Anyone can connect to our port: a browser opening a normal page, a script, or an old client. Without a check, we would treat them all as WebSocket clients and send them data they can't read. They also need a clear error, so they know what went wrong.
+
+**What we did:** We check that the request is an HTTP/1.1 `GET` with `Upgrade: websocket`, `Connection: Upgrade`, `Sec-WebSocket-Version: 13` and a valid `Sec-WebSocket-Key`. If not, we send an error and close the connection.
+
+**Why we did it this way:**
+- A request that isn't a valid WebSocket upgrade gets `400 Bad Request`.
+- A wrong version gets `426 Upgrade Required` instead, with `Sec-WebSocket-Version: 13`. That tells the client which version to retry with.
+- `Connection` can hold a list, such as Firefox's `keep-alive, Upgrade`, so we look for `upgrade` in the list instead of comparing the whole value.
+- The key must be 16 bytes in base64, which is always 22 characters followed by `==`.
+
+**Where:** `checkUpgrade` and `rejectionResponse` in `src/handshake.ts`
+
+## Step 3: Complete the handshake
+
+**The need:** The client will not send any messages until the server agrees to switch protocols. It also needs proof that it reached a real WebSocket server, not an ordinary HTTP server that replied by accident. Without a correct reply, the client drops the connection.
+
+**What we did:** We answer a valid request with `101 Switching Protocols` and a `Sec-WebSocket-Accept` header, then leave the connection open.
+
+**Why we did it this way:**
+- `Sec-WebSocket-Accept` is `base64(SHA-1(key + GUID))`, where the GUID is a fixed value from the RFC. It proves that the server understands WebSocket and is answering this request. It is not encryption or a login.
+- The reply must end exactly at the blank line. From then on the connection carries frames, so the client would read any extra byte as part of a frame.
+- The client's first frame can arrive together with its request. The parser returns those extra bytes as `rest`, and Step 4 will start reading from them.
+
+**Where:** `acceptanceResponse` in `src/handshake.ts`, called from `src/server.ts`
+
+## Step 4: Decode the frame header
+
+**The need:** After the handshake, everything on the connection is a sequence of frames. To the server they are just bytes, with nothing to show what they mean or where a message ends. Each frame starts with a header that answers this: what kind of frame it is, whether the message is finished, and how long the payload is.
+
+**What we did:** We wrote `parseFrameHeader`, which turns the first 2 to 10 bytes of a frame into FIN, RSV, opcode, MASK and payload length. The server logs the header of the first frame each client sends. For the "Hello" example in the RFC:
+
+```
+byte 1:  0x81 = 1 000 0001    FIN=1, RSV=000, opcode=0x1 (text)
+byte 2:  0x85 = 1 0000101     MASK=1, length=5
+```
+
+**Why we did it this way:**
+- Several values share one byte, so we pick each one out with a bit mask. For example, `first & 0b0000_1111` keeps only the opcode.
+- The length field has only 7 bits. A value of 0 to 125 is the length itself, 126 means the real length is in the next 2 bytes, and 127 means it is in the next 8 bytes. Small messages keep a tiny header, and large ones are still possible.
+- The parser takes a buffer and returns a result, and knows nothing about sockets. That lets us test it with example bytes and no network.
+- A header can arrive in pieces, so the parser returns `incomplete` until it has every byte it needs, just like the HTTP parser.
+- We refuse lengths above 2^53 - 1, because a JavaScript number can't hold them all exactly. The RFC itself forbids 2^63 and up.
+
+**Not done yet:** We don't read the payload, so we can't tell where the next frame starts. The server ignores everything after the first header until Step 5.
+
+**Where:** `src/frame.ts`, and `readFrames` in `src/server.ts`
