@@ -1,7 +1,9 @@
 import { createServer, type Server, type Socket } from 'node:net';
-import { parseFrameHeader, type FrameHeader } from './frame.ts';
+import { inspect } from 'node:util';
+import { parseClientFrame, type FrameHeader } from './frame.ts';
 import { acceptanceResponse, checkUpgrade, rejectionResponse, type RejectionCode } from './handshake.ts';
 import { parseHttpRequest, type HttpRequest } from './http-request.ts';
+import { Opcode } from './opcodes.ts';
 
 export interface ServerOptions {
   log: (line: string) => void;
@@ -55,25 +57,35 @@ function readFrames(socket: Socket, early: Buffer, log: ServerOptions['log']): v
   const onData = (chunk: Buffer): void => {
     received = Buffer.concat([received, chunk]);
 
-    const result = parseFrameHeader(received);
-    if (result.status === 'incomplete') return;
-    // Step 5 will read the payload. Until then we can't tell where the next frame starts, so stop here.
-    socket.off('data', onData);
+    // One chunk can hold several frames, so keep going until only part of one is left.
+    while (true) {
+      const result = parseClientFrame(received);
+      if (result.status === 'incomplete') return;
 
-    if (result.status === 'malformed') {
-      log('closing: the frame header is malformed');
-      socket.end();
-      return;
+      if (result.status === 'rejected') {
+        socket.off('data', onData);
+        log(`closing: ${result.reason}`);
+        socket.end();
+        return;
+      }
+      log(describeFrame(result.header, result.payload));
+      received = result.rest;
     }
-    log(describeFrame(result.header));
   };
   socket.on('data', onData);
   onData(early);
 }
 
-function describeFrame({ fin, rsv, opcode, masked, payloadLength }: FrameHeader): string {
-  const reserved = rsv.toString(2).padStart(3, '0');
-  return `frame: FIN=${Number(fin)} RSV=${reserved} opcode=0x${opcode.toString(16)} MASK=${Number(masked)} length=${payloadLength}`;
+function describeFrame({ fin, rsv, opcode, masked, payloadLength }: FrameHeader, payload: Buffer): string {
+  return [
+    `frame: FIN=${Number(fin)}`,
+    `RSV=${rsv.toString(2).padStart(3, '0')}`,
+    `opcode=0x${opcode.toString(16)}`,
+    `MASK=${Number(masked)}`,
+    `length=${payloadLength}`,
+    // `inspect` escapes control characters and shortens long payloads.
+    `payload=${inspect(opcode === Opcode.Text ? payload.toString() : payload, { maxStringLength: 100 })}`,
+  ].join(' ');
 }
 
 function describeRequest({ method, path, version, headers }: HttpRequest): string {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { parseFrameHeader } from '../src/frame.ts';
+import { parseClientFrame, parseFrameHeader } from '../src/frame.ts';
 
 function bytes(hex: string): Buffer {
   return Buffer.from(hex.replaceAll(' ', ''), 'hex');
@@ -79,4 +79,72 @@ describe('parseFrameHeader', () => {
       assert.equal(parseFrameHeader(bytes(hex)).status, 'malformed');
     });
   }
+});
+
+describe('parseClientFrame', () => {
+  /** The masked "Hello" text frame from RFC 6455 section 5.7. */
+  const HELLO = '81 85 37 fa 21 3d 7f 9f 4d 51 58';
+
+  function parseCompleteFrame(hex: string) {
+    const result = parseClientFrame(bytes(hex));
+    assert.equal(result.status, 'complete');
+    return result;
+  }
+
+  test('unmasks the payload', () => {
+    const { header, payload, rest } = parseCompleteFrame(HELLO);
+
+    assert.equal(payload.toString(), 'Hello');
+    assert.equal(header.opcode, 0x1);
+    assert.equal(rest.length, 0);
+  });
+
+  test('finds the masking key after a 16 bit length', () => {
+    const { payload } = parseCompleteFrame(`82 fe 00 7e 01 02 03 04 ${'00'.repeat(126)}`);
+
+    assert.equal(payload.length, 126);
+    assert.deepEqual(payload.subarray(0, 5), bytes('01 02 03 04 01'));
+  });
+
+  test('accepts an empty payload', () => {
+    assert.equal(parseCompleteFrame('81 80 37 fa 21 3d').payload.length, 0);
+  });
+
+  test('is incomplete until the last byte of the payload arrives', () => {
+    const full = bytes(HELLO);
+
+    for (let length = 0; length < full.length; length++) {
+      assert.equal(parseClientFrame(full.subarray(0, length)).status, 'incomplete', `after ${length} bytes`);
+    }
+    assert.equal(parseClientFrame(full).status, 'complete');
+  });
+
+  test('leaves the bytes of the next frame alone', () => {
+    const { payload, rest } = parseCompleteFrame(`${HELLO} 82 80 01`);
+
+    assert.equal(payload.toString(), 'Hello');
+    assert.deepEqual(rest, bytes('82 80 01'));
+  });
+
+  test('does not change the bytes it was given', () => {
+    const data = bytes(HELLO);
+    parseClientFrame(data);
+
+    assert.deepEqual(data, bytes(HELLO));
+  });
+
+  const rejected: [name: string, hex: string][] = [
+    ['an unmasked frame without waiting for its payload', '81 05'],
+    ['a malformed length', '82 ff 80 00 00 00 00 00 00 00'],
+    ['a payload over 16 MiB without waiting for it', '82 ff 00 00 00 00 01 00 00 01'],
+  ];
+  for (const [name, hex] of rejected) {
+    test(`rejects ${name}`, () => {
+      assert.equal(parseClientFrame(bytes(hex)).status, 'rejected');
+    });
+  }
+
+  test('waits for a payload of exactly 16 MiB', () => {
+    assert.equal(parseClientFrame(bytes('82 ff 00 00 00 00 01 00 00 00')).status, 'incomplete');
+  });
 });

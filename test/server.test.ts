@@ -28,7 +28,7 @@ const UPGRADE_REQUEST =
 
 /** The masked "Hello" text frame from RFC 6455 section 5.7. */
 const HELLO_FRAME = Buffer.from('818537fa213d7f9f4d5158', 'hex');
-const HELLO_HEADER = 'frame: FIN=1 RSV=000 opcode=0x1 MASK=1 length=5';
+const HELLO_LOG = "frame: FIN=1 RSV=000 opcode=0x1 MASK=1 length=5 payload='Hello'";
 
 describe('server', { timeout: 5_000 }, () => {
   test('logs the request a client sends', async (t) => {
@@ -75,7 +75,7 @@ describe('server', { timeout: 5_000 }, () => {
     assert.equal(ended, false);
   });
 
-  test('logs the header of a frame sent after the handshake', async (t) => {
+  test('logs a frame sent after the handshake', async (t) => {
     const { port, logged } = await startServer(t);
     const socket = await openSocket(t, port);
 
@@ -84,7 +84,7 @@ describe('server', { timeout: 5_000 }, () => {
     socket.write(HELLO_FRAME);
     await new Promise((resolve) => setTimeout(resolve, 50));
 
-    assert.equal(logged.at(-1), HELLO_HEADER);
+    assert.equal(logged.at(-1), HELLO_LOG);
   });
 
   test('reads a frame that arrives together with the request', async (t) => {
@@ -94,33 +94,62 @@ describe('server', { timeout: 5_000 }, () => {
     socket.write(Buffer.concat([Buffer.from(UPGRADE_REQUEST), HELLO_FRAME]));
     await new Promise((resolve) => setTimeout(resolve, 50));
 
-    assert.equal(logged.at(-1), HELLO_HEADER);
+    assert.equal(logged.at(-1), HELLO_LOG);
   });
 
-  test('reads a frame header that arrives in several pieces', async (t) => {
+  test('reads a frame that arrives one byte at a time', async (t) => {
     const { port, logged } = await startServer(t);
     const socket = await openSocket(t, port);
 
     socket.write(UPGRADE_REQUEST);
     await once(socket, 'data');
-    for (const piece of ['02', 'fe', '01', '00']) {
-      socket.write(Buffer.from(piece, 'hex'));
-      await new Promise((resolve) => setTimeout(resolve, 10));
+    for (const byte of HELLO_FRAME) {
+      socket.write(Buffer.from([byte]));
+      await new Promise((resolve) => setTimeout(resolve, 5));
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
 
-    assert.equal(logged.at(-1), 'frame: FIN=0 RSV=000 opcode=0x2 MASK=1 length=256');
+    assert.equal(logged.at(-1), HELLO_LOG);
   });
 
-  test('closes the connection when a frame header is malformed', async (t) => {
-    const { port } = await startServer(t);
+  test('reads every frame when one chunk holds one and a bit', async (t) => {
+    const { port, logged } = await startServer(t);
     const socket = await openSocket(t, port);
 
     socket.write(UPGRADE_REQUEST);
     await once(socket, 'data');
-    socket.write(Buffer.from('82ff8000000000000000', 'hex'));
+    socket.write(Buffer.concat([HELLO_FRAME, HELLO_FRAME, HELLO_FRAME.subarray(0, 4)]));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(logged.slice(-2), [HELLO_LOG, HELLO_LOG]);
+
+    socket.write(HELLO_FRAME.subarray(4));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(logged.slice(-3), [HELLO_LOG, HELLO_LOG, HELLO_LOG]);
+  });
+
+  test('escapes control characters in the payload it logs', async (t) => {
+    const { port, logged } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    // A key of zeros leaves the payload as it is: ESC [ 2 J, which clears a terminal.
+    socket.write(Buffer.from('8184000000001b5b324a', 'hex'));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    assert.match(logged.at(-1) ?? '', /payload='\\x1B\[2J'$/);
+  });
+
+  test('closes the connection on an unmasked frame and ignores what follows it', async (t) => {
+    const { port, logged } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    socket.write(Buffer.concat([Buffer.from('810548656c6c6f', 'hex'), HELLO_FRAME]));
 
     assert.equal(await text(socket), '');
+    assert.equal(logged.at(-1), 'closing: client frames must be masked');
   });
 
   test('answers a plain HTTP request with 400 and closes', async (t) => {

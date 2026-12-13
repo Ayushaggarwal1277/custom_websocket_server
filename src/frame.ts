@@ -48,3 +48,42 @@ export function parseFrameHeader(data: Buffer): HeaderResult {
   };
   return { status: 'complete', header, rest: data.subarray(size) };
 }
+
+export type FrameResult =
+  | { status: 'incomplete' }
+  | { status: 'rejected'; reason: string }
+  /** `rest` is whatever follows the frame, such as the start of the next one. */
+  | { status: 'complete'; header: FrameHeader; payload: Buffer; rest: Buffer };
+
+const MASKING_KEY_BYTES = 4;
+
+/** Stops a client from filling memory with one enormous frame. */
+const MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
+
+/** Parses the client frame at the start of `data`. Call it again with more bytes while it returns `incomplete`. */
+export function parseClientFrame(data: Buffer): FrameResult {
+  const result = parseFrameHeader(data);
+  if (result.status === 'incomplete') return result;
+  if (result.status === 'malformed') return { status: 'rejected', reason: 'the payload length is invalid' };
+
+  // Both of these are known from the header, so don't wait for a payload we won't use.
+  const { header, rest: body } = result;
+  if (!header.masked) return { status: 'rejected', reason: 'client frames must be masked' };
+  if (header.payloadLength > MAX_PAYLOAD_BYTES) return { status: 'rejected', reason: 'the payload is too large' };
+
+  const end = MASKING_KEY_BYTES + header.payloadLength;
+  if (body.length < end) return { status: 'incomplete' };
+
+  const key = body.subarray(0, MASKING_KEY_BYTES);
+  const payload = unmask(body.subarray(MASKING_KEY_BYTES, end), key);
+  return { status: 'complete', header, payload, rest: body.subarray(end) };
+}
+
+/** XORs each byte with the key byte at position i mod 4 (RFC 6455 section 5.3). */
+function unmask(masked: Buffer, key: Buffer): Buffer {
+  const payload = Buffer.from(masked);
+  for (let i = 0; i < payload.length; i++) {
+    payload[i]! ^= key[i % MASKING_KEY_BYTES]!;
+  }
+  return payload;
+}
