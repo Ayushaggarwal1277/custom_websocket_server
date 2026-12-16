@@ -287,3 +287,36 @@ after:   leftover = copy of [82]  → 1 byte, and the joined buffer can be freed
 - The benchmark is unchanged at about 105 ms.
 
 **Where:** `onData` in `readFrames` (`src/server.ts`), and the `test` script in `package.json`
+
+## Step 10: The closing handshake
+
+**The need:** Until now the server ended a connection by simply closing TCP. The client couldn't tell a clean goodbye from a crash, or learn what it did wrong. When a client wanted to leave, the server ignored its close frame, so clients such as Node's `WebSocket` waited for an answer that never came.
+
+**What we did:**
+- When a client sends a close frame, the server answers with a close frame carrying the same status code, then closes TCP. Anything the client sends after its close frame is ignored.
+- Every error now sends a close frame with a status code and the reason before the connection closes.
+- When a client disappears without a close frame, the server logs `client disconnected without a close frame (1006)`.
+
+| Status code | Meaning | When we send it |
+|---|---|---|
+| 1000 | normal closure | the client closed without a code |
+| 1002 | protocol error | unmasked frame, unknown opcode, bad length, invalid control frame, wrong fragment order, bad close frame |
+| 1007 | invalid payload data | text or a close reason that isn't valid UTF-8 |
+| 1009 | message too big | a frame or message over 16 MiB |
+| (any) | the client's own code | echoed back when the client closes |
+
+```
+client: 88 82 37 fa 21 3d 34 12   close, masked, code 03 e8 (1000)
+server: 88 02 03 e8               close, code 1000, then TCP closes
+```
+
+**Why we did it this way:**
+- A close frame's payload is empty, or a 2 byte code followed by an optional UTF-8 reason. One byte is too short for a code, so it is a protocol error.
+- Some codes must never be sent. 1005 ("no code") and 1006 ("closed without a close frame") only describe what happened locally, and 1015 is for TLS failures. We answer those, and codes no one has assigned, with 1002. We accept 1000 to 1003, 1007 to 1014 (1012 to 1014 were added to the IANA registry after RFC 6455) and 3000 to 4999, which are for libraries and applications.
+- We echo the client's code but not its reason. The code is what tells the client its close was understood.
+- `socket.end(closeFrame)` sends the close frame and then closes TCP. The RFC asks the server to be the one that closes TCP, so the client isn't left holding a socket in its closing state.
+- We log the client's reason through `inspect`, which escapes control characters, for the same reason we escape payloads.
+- A client that is killed, or that loses its network, never sends a close frame. TCP just ends, or is reset if the process dies. websocat behaves this way on Ctrl+C: it exits at once without a close frame, so the server logs 1006. Sending EOF (Ctrl+D, or the end of piped input) makes websocat send a close frame, and the server logs `client closed with no code`. Before, the server logged nothing, or only `connection error: read ECONNRESET`. Now the socket's `close` event logs it with 1006, the RFC's code for a connection that closed without a close frame. 1006 only ever appears in logs: it must never be sent, which is why `parseClosePayload` rejects it. A `closing` flag, set when we send our close frame, keeps a normal close from being reported this way.
+- Every rejection now carries its code. `reject(code, reason)` in `src/close.ts` builds them, so each check in the parsers stays one line.
+
+**Where:** `src/close.ts`, the codes in `src/frame.ts` and `src/message.ts`, and `close`, `fail` and the close frame handling in `readFrames` (`src/server.ts`)
