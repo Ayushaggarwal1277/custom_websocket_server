@@ -265,6 +265,25 @@ after:  chunk 1 → join, parse: needs 16 MiB    chunks 2-255 → wait    chunk 
 - `parseClientFrame` still knows nothing about sockets. It only adds a number to its answer, so the frame tests check it with no network.
 - The fragment list in the assembler already copied each byte once, so it didn't need this.
 
-**Not done yet:** After a frame, the bytes left over are a view into the joined buffer, which keeps the whole buffer in memory. A client that sends a 16 MiB frame plus one byte of the next one, then goes quiet, keeps 16 MiB alive on the server until more data arrives.
+**Not done yet:** After a frame, the bytes left over are a view into the joined buffer, which keeps the whole buffer in memory. The next improvement fixes this.
 
 **Where:** the `needed` field in `parseClientFrame` (`src/frame.ts`), and `onData` in `readFrames` (`src/server.ts`)
+
+## Improvement: Free a large frame once it is read
+
+**The need:** After a frame was read, the bytes left over (`rest`) were a view into the buffer that held the frame. A view is only a window: it shares that buffer's memory, so while the view exists the whole buffer stays in memory. A client could send a 16 MiB frame plus one byte of the next frame, then go quiet, and the server kept all 16 MiB for that connection. Many such clients could use up the server's memory.
+
+**What we did:** When only part of a frame is left, we copy those bytes into a new buffer of their own with `Buffer.from(received)`. Nothing then points into the joined buffer, so the garbage collector can free it.
+
+```
+joined buffer: [ 16 MiB frame ........................ | 82 ]
+before:  leftover = view of [82]  → keeps the whole buffer alive
+after:   leftover = copy of [82]  → 1 byte, and the joined buffer can be freed
+```
+
+**Why we did it this way:**
+- The copy is small: at most the start of the next frame, never more than one chunk. When no frame was read in a round, the copy is of a few header bytes.
+- The test runs the server in the test process, sends a 16 MiB frame plus one byte, and measures `process.memoryUsage().arrayBuffers` after forcing garbage collection. Without the fix it holds exactly 16.0 MiB. Forcing garbage collection needs Node's `--expose-gc` flag, so `npm test` now passes it.
+- The benchmark is unchanged at about 105 ms.
+
+**Where:** `onData` in `readFrames` (`src/server.ts`), and the `test` script in `package.json`

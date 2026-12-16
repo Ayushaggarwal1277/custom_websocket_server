@@ -164,6 +164,32 @@ describe('server', { timeout: 5_000 }, () => {
     assert.deepEqual(await receive(socket, expected.length), expected);
   });
 
+  test('frees a large frame once it is read, even when part of the next frame is left over', async (t) => {
+    const gc = globalThis.gc;
+    assert.ok(gc, 'the tests must run with --expose-gc');
+    const { port } = await startServer(t);
+    const socket = await openSocket(t, port);
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+
+    gc();
+    const before = process.memoryUsage().arrayBuffers;
+    const payloadLength = 16 * 1024 * 1024;
+    // The large frame, then the first byte of the next one, which keeps the server waiting for more.
+    let frame: Buffer | undefined = Buffer.concat([maskedFrame(0x2, Buffer.alloc(payloadLength)), Buffer.from([0x82])]);
+    socket.write(frame);
+    frame = undefined;
+    const echoLength = (await receive(socket, payloadLength + 10)).length;
+    // Buffers are freed by the garbage collector, sometimes only on a second pass after the event loop turns.
+    await new Promise((resolve) => setImmediate(resolve));
+    gc();
+    gc();
+    const held = process.memoryUsage().arrayBuffers - before;
+
+    assert.equal(echoLength, payloadLength + 10);
+    assert.ok(held < 4 * 1024 * 1024, `${(held / 1024 / 1024).toFixed(1)} MiB is still held after the frame was read`);
+  });
+
   test('escapes control characters in the payload it logs', async (t) => {
     const { port, logged } = await startServer(t);
     const socket = await openSocket(t, port);

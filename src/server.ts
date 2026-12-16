@@ -77,7 +77,9 @@ function readFrames(socket: Socket, early: Buffer, log: ServerOptions['log']): v
     while (true) {
       const result = parseClientFrame(received);
       if (result.status === 'incomplete') {
-        chunks = [received];
+        // `received` may be a view into the joined buffer, which would keep the frames already read in
+        // memory. Copying the few bytes left over lets that buffer be freed.
+        chunks = [Buffer.from(received)];
         buffered = received.length;
         needed = result.needed ?? 0;
         return;
