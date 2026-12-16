@@ -69,15 +69,25 @@ function readFrames(socket: Socket, early: Buffer, log: ServerOptions['log']): v
         return;
       }
       log(describeFrame(result.header, result.payload));
-      const { opcode } = result.header;
-      if (opcode === Opcode.Text || opcode === Opcode.Binary) {
-        socket.write(encodeServerFrame(opcode, result.payload));
-      }
+      reply(socket, result.header.opcode, result.payload);
       received = result.rest;
     }
   };
   socket.on('data', onData);
   onData(early);
+}
+
+/** Echoes messages and answers pings. A pong needs no answer, since we never send pings. */
+function reply(socket: Socket, opcode: number, payload: Buffer): void {
+  switch (opcode) {
+    case Opcode.Text:
+    case Opcode.Binary:
+      socket.write(encodeServerFrame(opcode, payload));
+      break;
+    case Opcode.Ping:
+      socket.write(encodeServerFrame(Opcode.Pong, payload));
+      break;
+  }
 }
 
 function describeFrame({ fin, rsv, opcode, masked, payloadLength }: FrameHeader, payload: Buffer): string {

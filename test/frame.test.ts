@@ -137,12 +137,19 @@ describe('parseClientFrame', () => {
     ['an unmasked frame without waiting for its payload', '81 05'],
     ['a malformed length', '82 ff 80 00 00 00 00 00 00 00'],
     ['a payload over 16 MiB without waiting for it', '82 ff 00 00 00 00 01 00 00 01'],
+    ['a ping with a payload over 125 bytes without waiting for it', '89 fe 00 7e'],
+    ['a close frame with a payload over 125 bytes without waiting for it', '88 fe 00 7e'],
+    ['a fragmented ping', '09 80 37 fa 21 3d'],
   ];
   for (const [name, hex] of rejected) {
     test(`rejects ${name}`, () => {
       assert.equal(parseClientFrame(bytes(hex)).status, 'rejected');
     });
   }
+
+  test('accepts a ping with a payload of exactly 125 bytes', () => {
+    assert.equal(parseCompleteFrame(`89 fd 37 fa 21 3d ${'00'.repeat(125)}`).payload.length, 125);
+  });
 
   test('waits for a payload of exactly 16 MiB', () => {
     assert.equal(parseClientFrame(bytes('82 ff 00 00 00 00 01 00 00 00')).status, 'incomplete');

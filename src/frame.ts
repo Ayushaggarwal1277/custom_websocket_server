@@ -60,16 +60,30 @@ const MASKING_KEY_BYTES = 4;
 /** Stops a client from filling memory with one enormous frame. */
 const MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
 
+/** Control frames (close, ping, pong) must fit in one short frame (RFC 6455 section 5.5). */
+const MAX_CONTROL_PAYLOAD_BYTES = 125;
+
+/** Control frames have opcodes 0x8 to 0xF, the ones with the top opcode bit set. */
+function isControlFrame(opcode: number): boolean {
+  return (opcode & 0b1000) !== 0;
+}
+
 /** Parses the client frame at the start of `data`. Call it again with more bytes while it returns `incomplete`. */
 export function parseClientFrame(data: Buffer): FrameResult {
   const result = parseFrameHeader(data);
   if (result.status === 'incomplete') return result;
   if (result.status === 'malformed') return { status: 'rejected', reason: 'the payload length is invalid' };
 
-  // Both of these are known from the header, so don't wait for a payload we won't use.
+  // All of these are known from the header, so don't wait for a payload we won't use.
   const { header, rest: body } = result;
   if (!header.masked) return { status: 'rejected', reason: 'client frames must be masked' };
   if (header.payloadLength > MAX_PAYLOAD_BYTES) return { status: 'rejected', reason: 'the payload is too large' };
+  if (isControlFrame(header.opcode)) {
+    if (header.payloadLength > MAX_CONTROL_PAYLOAD_BYTES) {
+      return { status: 'rejected', reason: 'a control frame payload is over 125 bytes' };
+    }
+    if (!header.fin) return { status: 'rejected', reason: 'a control frame is fragmented' };
+  }
 
   const end = MASKING_KEY_BYTES + header.payloadLength;
   if (body.length < end) return { status: 'incomplete' };

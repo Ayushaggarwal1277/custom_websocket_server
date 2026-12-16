@@ -199,16 +199,50 @@ describe('server', { timeout: 5_000 }, () => {
     });
   }
 
-  test('does not echo frames that are neither text nor binary', async (t) => {
+  test('answers a ping with a pong that carries the same payload', async (t) => {
     const { port } = await startServer(t);
     const socket = await openSocket(t, port);
 
     socket.write(UPGRADE_REQUEST);
     await once(socket, 'data');
-    // An unsolicited pong gets no reply, so the first bytes back are the echo of the text frame after it.
+    socket.write(Buffer.from('898537fa213d7f9f4d5158', 'hex'));
+
+    assert.deepEqual(await receive(socket, 7), Buffer.from('8a0548656c6c6f', 'hex'));
+  });
+
+  test('answers a ping with no payload', async (t) => {
+    const { port } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    socket.write(maskedFrame(0x9, Buffer.alloc(0)));
+
+    assert.deepEqual(await receive(socket, 2), Buffer.from('8a00', 'hex'));
+  });
+
+  test('ignores a pong it did not ask for', async (t) => {
+    const { port } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    // If the pong got a reply, it would arrive before the echo of the text frame that follows it.
     socket.write(Buffer.concat([maskedFrame(0xa, Buffer.from('ping?')), HELLO_FRAME]));
 
     assert.deepEqual(await receive(socket, 7), Buffer.from('810548656c6c6f', 'hex'));
+  });
+
+  test('closes the connection on a ping with a payload over 125 bytes', async (t) => {
+    const { port, logged } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    socket.write(maskedFrame(0x9, Buffer.alloc(126)));
+
+    assert.equal(await text(socket), '');
+    assert.equal(logged.at(-1), 'closing: a control frame payload is over 125 bytes');
   });
 
   test('closes the connection on an unmasked frame and ignores what follows it', async (t) => {
