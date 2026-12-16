@@ -136,6 +136,35 @@ describe('createMessageAssembler', () => {
       );
     });
 
+    test('rejects invalid UTF-8 in the first fragment without waiting for the last', () => {
+      const [result] = assembleAll([[false, 0x1, hex('ce ba ff')]]);
+
+      assert.equal(result?.status, 'rejected');
+    });
+
+    test('rejects a surrogate as soon as the fragment that makes it invalid arrives', () => {
+      const results = assembleAll([
+        [false, 0x1, hex('ed')],
+        [false, 0x0, hex('a0 80')],
+      ]);
+
+      // ed on its own could still start a valid character, such as ed 9f bf.
+      assert.deepEqual(
+        results.map((result) => result.status),
+        ['partial', 'rejected'],
+      );
+    });
+
+    test('starts each text message with a fresh check', () => {
+      const results = assembleAll([
+        [false, 0x1, hex('ce')],
+        [true, 0x0, hex('ba')],
+        [true, 0x1, hex('ce ba')],
+      ]);
+
+      assert.equal(results.at(-1)?.status, 'complete');
+    });
+
     test('does not check binary messages', () => {
       const [result] = assembleAll([[true, 0x2, hex('ce ba ff')]]);
 

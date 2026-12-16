@@ -223,3 +223,24 @@ ce | ba                            one character split across two fragments: val
 **Not done yet:** The connection closes without a close frame, so the client isn't told why. Step 10 sends code 1007.
 
 **Where:** the end of `createMessageAssembler` in `src/message.ts`
+
+## Improvement: Check UTF-8 one fragment at a time
+
+**The need:** Step 9 checked a text message only once it was whole. A client could put a bad byte in the first fragment and then keep sending fragments up to 16 MiB, and the server would store all of it before noticing.
+
+**What we did:** Each text message gets its own `TextDecoder` in strict (`fatal`) mode. Every fragment goes through it as it arrives, so the server closes the connection at the first fragment that can't be UTF-8.
+
+```
+ce ff | 61 | 62      rejected at fragment 1, not 3
+ce | ba              accepted: the decoder holds ce until ba arrives
+ed | a0 80           rejected at fragment 2: ed alone could still start ed 9f bf
+ce ba | ce           rejected at the last fragment: a character is left unfinished
+```
+
+**Why we did it this way:**
+- `decode(fragment, { stream: true })` keeps the bytes of a character split across fragments and finishes it with the next one. This is what made checking whole messages necessary before.
+- On the last fragment we call `decode` without `stream`. That tells the decoder nothing more is coming, so a character left unfinished fails.
+- The decoder builds a string we throw away. A hand-written byte-by-byte checker would avoid that, but it is about 40 lines of tricky code for little gain.
+- `TextDecoder` is imported from `node:util` because, with our TypeScript settings, the global one can't be used as a type.
+
+**Where:** `createMessageAssembler` and `continuesValidUtf8` in `src/message.ts`

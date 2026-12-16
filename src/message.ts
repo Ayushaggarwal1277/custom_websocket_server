@@ -1,4 +1,4 @@
-import { isUtf8 } from 'node:buffer';
+import { TextDecoder } from 'node:util';
 import { MAX_PAYLOAD_BYTES, type FrameHeader } from './frame.ts';
 import { Opcode } from './opcodes.ts';
 
@@ -13,6 +13,8 @@ interface PartialMessage {
   opcode: number;
   fragments: Buffer[];
   length: number;
+  /** Checks a text message's UTF-8 one fragment at a time. Binary messages have none. */
+  utf8: TextDecoder | undefined;
 }
 
 /**
@@ -27,9 +29,13 @@ export function createMessageAssembler(): (header: FrameHeader, payload: Buffer)
       if (!message) return { status: 'rejected', reason: 'a continuation frame has no message to continue' };
     } else {
       if (message) return { status: 'rejected', reason: 'a new message started before the last one finished' };
-      message = { opcode: header.opcode, fragments: [], length: 0 };
+      const utf8 = header.opcode === Opcode.Text ? new TextDecoder('utf-8', { fatal: true }) : undefined;
+      message = { opcode: header.opcode, fragments: [], length: 0, utf8 };
     }
 
+    if (message.utf8 && !continuesValidUtf8(message.utf8, payload, header.fin)) {
+      return { status: 'rejected', reason: 'a text message is not valid UTF-8' };
+    }
     message.fragments.push(payload);
     message.length += payload.length;
     if (message.length > MAX_PAYLOAD_BYTES) return { status: 'rejected', reason: 'the message is too large' };
@@ -37,11 +43,20 @@ export function createMessageAssembler(): (header: FrameHeader, payload: Buffer)
 
     const { opcode, fragments } = message;
     message = undefined;
-    const whole = Buffer.concat(fragments);
-    // Checked only once the message is whole, because a character can be split across fragments.
-    if (opcode === Opcode.Text && !isUtf8(whole)) {
-      return { status: 'rejected', reason: 'a text message is not valid UTF-8' };
-    }
-    return { status: 'complete', opcode, payload: whole };
+    return { status: 'complete', opcode, payload: Buffer.concat(fragments) };
   };
+}
+
+/**
+ * Feeds the next fragment of a text message to its decoder, and returns false as soon as the bytes so far
+ * can't be UTF-8. A character split across fragments is held until the next one. On the last fragment,
+ * a character left unfinished fails too.
+ */
+function continuesValidUtf8(decoder: TextDecoder, fragment: Buffer, last: boolean): boolean {
+  try {
+    decoder.decode(fragment, { stream: !last });
+    return true;
+  } catch {
+    return false;
+  }
 }
