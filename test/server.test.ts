@@ -32,9 +32,10 @@ const HELLO_FRAME = Buffer.from('818537fa213d7f9f4d5158', 'hex');
 const HELLO_LOG = "frame: FIN=1 RSV=000 opcode=0x1 MASK=1 length=5 payload='Hello'";
 
 /** Builds the frame a client would send: the server's encoding, plus the MASK bit and a masking key. */
-function maskedFrame(opcode: number, payload: Buffer): Buffer {
+function maskedFrame(opcode: number, payload: Buffer, fin = true): Buffer {
   const unmasked = encodeServerFrame(opcode, payload);
   const header = Buffer.from(unmasked.subarray(0, unmasked.length - payload.length));
+  if (!fin) header[0]! &= 0b0111_1111;
   header[1]! |= 0b1000_0000;
   const key = Buffer.from('37fa213d', 'hex');
   return Buffer.concat([header, key, payload.map((byte, i) => byte ^ key[i % 4]!)]);
@@ -243,6 +244,45 @@ describe('server', { timeout: 5_000 }, () => {
 
     assert.equal(await text(socket), '');
     assert.equal(logged.at(-1), 'closing: a control frame payload is over 125 bytes');
+  });
+
+  test('echoes a fragmented message as one message', async (t) => {
+    const { port } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    socket.write(maskedFrame(0x1, Buffer.from('Hel'), false));
+    socket.write(maskedFrame(0x0, Buffer.from('lo')));
+
+    assert.deepEqual(await receive(socket, 7), Buffer.from('810548656c6c6f', 'hex'));
+  });
+
+  test('answers a ping between fragments, then echoes the whole message', async (t) => {
+    const { port } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    socket.write(maskedFrame(0x1, Buffer.from('Hel'), false));
+    socket.write(maskedFrame(0x9, Buffer.from('ping')));
+    socket.write(maskedFrame(0x0, Buffer.from('lo')));
+
+    const pong = Buffer.from('8a0470696e67', 'hex');
+    const echo = Buffer.from('810548656c6c6f', 'hex');
+    assert.deepEqual(await receive(socket, pong.length + echo.length), Buffer.concat([pong, echo]));
+  });
+
+  test('closes the connection on a continuation frame with no message to continue', async (t) => {
+    const { port, logged } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    socket.write(maskedFrame(0x0, Buffer.from('lo')));
+
+    assert.equal(await text(socket), '');
+    assert.equal(logged.at(-1), 'closing: a continuation frame has no message to continue');
   });
 
   test('closes the connection on an unmasked frame and ignores what follows it', async (t) => {

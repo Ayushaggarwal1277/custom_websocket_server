@@ -140,6 +140,8 @@ describe('parseClientFrame', () => {
     ['a ping with a payload over 125 bytes without waiting for it', '89 fe 00 7e'],
     ['a close frame with a payload over 125 bytes without waiting for it', '88 fe 00 7e'],
     ['a fragmented ping', '09 80 37 fa 21 3d'],
+    ['an unknown data opcode', '83 80 37 fa 21 3d'],
+    ['an unknown control opcode', '8b 80 37 fa 21 3d'],
   ];
   for (const [name, hex] of rejected) {
     test(`rejects ${name}`, () => {

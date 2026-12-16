@@ -1,8 +1,9 @@
 import { createServer, type Server, type Socket } from 'node:net';
 import { inspect } from 'node:util';
-import { encodeServerFrame, parseClientFrame, type FrameHeader } from './frame.ts';
+import { encodeServerFrame, isControlFrame, parseClientFrame, type FrameHeader } from './frame.ts';
 import { acceptanceResponse, checkUpgrade, rejectionResponse, type RejectionCode } from './handshake.ts';
 import { parseHttpRequest, type HttpRequest } from './http-request.ts';
+import { createMessageAssembler } from './message.ts';
 import { Opcode } from './opcodes.ts';
 
 export interface ServerOptions {
@@ -53,6 +54,13 @@ function handleConnection(socket: Socket, log: ServerOptions['log']): void {
 /** Takes over the connection once the handshake is done. `early` is any bytes that came with the request. */
 function readFrames(socket: Socket, early: Buffer, log: ServerOptions['log']): void {
   let received: Buffer = Buffer.alloc(0);
+  const assemble = createMessageAssembler();
+
+  const fail = (reason: string): void => {
+    socket.off('data', onData);
+    log(`closing: ${reason}`);
+    socket.end();
+  };
 
   const onData = (chunk: Buffer): void => {
     received = Buffer.concat([received, chunk]);
@@ -61,33 +69,35 @@ function readFrames(socket: Socket, early: Buffer, log: ServerOptions['log']): v
     while (true) {
       const result = parseClientFrame(received);
       if (result.status === 'incomplete') return;
-
       if (result.status === 'rejected') {
-        socket.off('data', onData);
-        log(`closing: ${result.reason}`);
-        socket.end();
+        fail(result.reason);
         return;
       }
-      log(describeFrame(result.header, result.payload));
-      reply(socket, result.header.opcode, result.payload);
-      received = result.rest;
+
+      const { header, payload, rest } = result;
+      log(describeFrame(header, payload));
+      received = rest;
+
+      // Control frames can arrive between the fragments of a message, so answer them at once.
+      if (isControlFrame(header.opcode)) {
+        answerControlFrame(socket, header.opcode, payload);
+        continue;
+      }
+      const message = assemble(header, payload);
+      if (message.status === 'rejected') {
+        fail(message.reason);
+        return;
+      }
+      if (message.status === 'complete') socket.write(encodeServerFrame(message.opcode, message.payload));
     }
   };
   socket.on('data', onData);
   onData(early);
 }
 
-/** Echoes messages and answers pings. A pong needs no answer, since we never send pings. */
-function reply(socket: Socket, opcode: number, payload: Buffer): void {
-  switch (opcode) {
-    case Opcode.Text:
-    case Opcode.Binary:
-      socket.write(encodeServerFrame(opcode, payload));
-      break;
-    case Opcode.Ping:
-      socket.write(encodeServerFrame(Opcode.Pong, payload));
-      break;
-  }
+/** Answers pings. A pong needs no answer, since we never send pings. */
+function answerControlFrame(socket: Socket, opcode: number, payload: Buffer): void {
+  if (opcode === Opcode.Ping) socket.write(encodeServerFrame(Opcode.Pong, payload));
 }
 
 function describeFrame({ fin, rsv, opcode, masked, payloadLength }: FrameHeader, payload: Buffer): string {

@@ -1,3 +1,5 @@
+import { Opcode } from './opcodes.ts';
+
 /** Everything a frame says about its payload (RFC 6455 section 5.2). */
 export interface FrameHeader {
   /** Whether this is the last frame of a message. */
@@ -57,16 +59,19 @@ export type FrameResult =
 
 const MASKING_KEY_BYTES = 4;
 
-/** Stops a client from filling memory with one enormous frame. */
-const MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
+/** Stops a client from filling memory with one enormous frame, or one enormous message made of many frames. */
+export const MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
 
 /** Control frames (close, ping, pong) must fit in one short frame (RFC 6455 section 5.5). */
 const MAX_CONTROL_PAYLOAD_BYTES = 125;
 
 /** Control frames have opcodes 0x8 to 0xF, the ones with the top opcode bit set. */
-function isControlFrame(opcode: number): boolean {
+export function isControlFrame(opcode: number): boolean {
   return (opcode & 0b1000) !== 0;
 }
+
+/** The RFC reserves the other opcodes for later use, so a frame with one can't be understood. */
+const KNOWN_OPCODES: ReadonlySet<number> = new Set(Object.values(Opcode));
 
 /** Parses the client frame at the start of `data`. Call it again with more bytes while it returns `incomplete`. */
 export function parseClientFrame(data: Buffer): FrameResult {
@@ -77,6 +82,7 @@ export function parseClientFrame(data: Buffer): FrameResult {
   // All of these are known from the header, so don't wait for a payload we won't use.
   const { header, rest: body } = result;
   if (!header.masked) return { status: 'rejected', reason: 'client frames must be masked' };
+  if (!KNOWN_OPCODES.has(header.opcode)) return { status: 'rejected', reason: 'the opcode is unknown' };
   if (header.payloadLength > MAX_PAYLOAD_BYTES) return { status: 'rejected', reason: 'the payload is too large' };
   if (isControlFrame(header.opcode)) {
     if (header.payloadLength > MAX_CONTROL_PAYLOAD_BYTES) {
