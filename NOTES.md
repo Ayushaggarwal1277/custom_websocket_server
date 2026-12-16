@@ -133,3 +133,26 @@ byte 2:  0x85 = 1 0000101     MASK=1, length=5
 **Not done yet:** We close the TCP connection without sending a close frame, so the client isn't told why. Step 10 adds the proper status codes, such as 1002. The server also doesn't reply to messages until Step 6.
 
 **Where:** `parseClientFrame` in `src/frame.ts`, and `readFrames` in `src/server.ts`
+
+## Step 6: Encode server frames and echo messages
+
+**The need:** Until now the server only listened. It read every frame but never answered, so a client couldn't tell its messages had arrived. To reply, the server has to build frames of its own.
+
+**What we did:** We wrote `encodeServerFrame`, which turns an opcode and a payload into the bytes of a frame. The server now sends every text or binary message back with the same opcode, which makes it an echo server.
+
+```
+Hello as a server frame:  81 05 48 65 6c 6c 6f
+                          │  │  └─ payload, as it is
+                          │  └─ MASK=0, length=5
+                          └─ FIN=1, opcode=0x1 (text)
+```
+
+**Why we did it this way:**
+- Server frames are never masked, so the MASK bit is 0 and there is no masking key. The RFC requires this. Masking protects against a malicious page in a browser, and the server isn't one.
+- The encoder picks the shortest length encoding that fits: 7 bits for 0 to 125 bytes, 16 bits up to 65,535 and 64 bits above that. This mirrors what `parseFrameHeader` reads, and a test checks that the parser reads back every frame the encoder builds.
+- FIN is always 1, because we send each message as a single frame.
+- We echo only text (0x1) and binary (0x2). Ping, pong and close frames are not messages, and sending one back would mean something else to the client. Step 7 answers pings with a pong and Step 10 answers close frames.
+
+**Not done yet:** A message split into fragments comes back wrong: only the first fragment is echoed, as if it were the whole message, and the continuation frames (opcode 0x0) are dropped. Step 8 joins the fragments first. Pings get no pong until Step 7.
+
+**Where:** `encodeServerFrame` in `src/frame.ts`, and `readFrames` in `src/server.ts`
