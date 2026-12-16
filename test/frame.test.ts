@@ -149,19 +149,23 @@ describe('parseClientFrame', () => {
     assert.deepEqual(data, bytes(HELLO));
   });
 
-  const rejected: [name: string, hex: string][] = [
-    ['an unmasked frame without waiting for its payload', '81 05'],
-    ['a malformed length', '82 ff 80 00 00 00 00 00 00 00'],
-    ['a payload over 16 MiB without waiting for it', '82 ff 00 00 00 00 01 00 00 01'],
-    ['a ping with a payload over 125 bytes without waiting for it', '89 fe 00 7e'],
-    ['a close frame with a payload over 125 bytes without waiting for it', '88 fe 00 7e'],
-    ['a fragmented ping', '09 80 37 fa 21 3d'],
-    ['an unknown data opcode', '83 80 37 fa 21 3d'],
-    ['an unknown control opcode', '8b 80 37 fa 21 3d'],
+  // 1002 is a protocol error and 1009 a message too big to handle (RFC 6455 section 7.4.1).
+  const rejected: [name: string, hex: string, code: number][] = [
+    ['an unmasked frame without waiting for its payload', '81 05', 1002],
+    ['a malformed length', '82 ff 80 00 00 00 00 00 00 00', 1002],
+    ['a payload over 16 MiB without waiting for it', '82 ff 00 00 00 00 01 00 00 01', 1009],
+    ['a ping with a payload over 125 bytes without waiting for it', '89 fe 00 7e', 1002],
+    ['a close frame with a payload over 125 bytes without waiting for it', '88 fe 00 7e', 1002],
+    ['a fragmented ping', '09 80 37 fa 21 3d', 1002],
+    ['an unknown data opcode', '83 80 37 fa 21 3d', 1002],
+    ['an unknown control opcode', '8b 80 37 fa 21 3d', 1002],
   ];
-  for (const [name, hex] of rejected) {
-    test(`rejects ${name}`, () => {
-      assert.equal(parseClientFrame(bytes(hex)).status, 'rejected');
+  for (const [name, hex, code] of rejected) {
+    test(`rejects ${name} with close code ${code}`, () => {
+      const result = parseClientFrame(bytes(hex));
+
+      assert.equal(result.status, 'rejected');
+      assert.equal(result.status === 'rejected' && result.code, code);
     });
   }
 

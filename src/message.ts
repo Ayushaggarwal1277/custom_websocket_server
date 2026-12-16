@@ -1,4 +1,5 @@
 import { TextDecoder } from 'node:util';
+import { CloseCode, reject, type Rejection } from './close.ts';
 import { MAX_PAYLOAD_BYTES, type FrameHeader } from './frame.ts';
 import { Opcode } from './opcodes.ts';
 
@@ -6,7 +7,7 @@ export type AssembleResult =
   /** The frame was a fragment, and more are needed to finish the message. */
   | { status: 'partial' }
   | { status: 'complete'; opcode: number; payload: Buffer }
-  | { status: 'rejected'; reason: string };
+  | Rejection;
 
 /** The message being put together: its opcode comes from the first fragment. */
 interface PartialMessage {
@@ -26,19 +27,19 @@ export function createMessageAssembler(): (header: FrameHeader, payload: Buffer)
 
   return (header, payload) => {
     if (header.opcode === Opcode.Continuation) {
-      if (!message) return { status: 'rejected', reason: 'a continuation frame has no message to continue' };
+      if (!message) return reject(CloseCode.ProtocolError, 'a continuation frame has no message to continue');
     } else {
-      if (message) return { status: 'rejected', reason: 'a new message started before the last one finished' };
+      if (message) return reject(CloseCode.ProtocolError, 'a new message started before the last one finished');
       const utf8 = header.opcode === Opcode.Text ? new TextDecoder('utf-8', { fatal: true }) : undefined;
       message = { opcode: header.opcode, fragments: [], length: 0, utf8 };
     }
 
     if (message.utf8 && !continuesValidUtf8(message.utf8, payload, header.fin)) {
-      return { status: 'rejected', reason: 'a text message is not valid UTF-8' };
+      return reject(CloseCode.InvalidPayload, 'a text message is not valid UTF-8');
     }
     message.fragments.push(payload);
     message.length += payload.length;
-    if (message.length > MAX_PAYLOAD_BYTES) return { status: 'rejected', reason: 'the message is too large' };
+    if (message.length > MAX_PAYLOAD_BYTES) return reject(CloseCode.MessageTooBig, 'the message is too large');
     if (!header.fin) return { status: 'partial' };
 
     const { opcode, fragments } = message;

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { on, once } from 'node:events';
 import { connect, type AddressInfo, type Socket } from 'node:net';
-import { text } from 'node:stream/consumers';
+import { buffer, text } from 'node:stream/consumers';
 import { describe, test, type TestContext } from 'node:test';
+import { closePayload } from '../src/close.ts';
 import { encodeServerFrame } from '../src/frame.ts';
 import { createWebSocketServer } from '../src/server.ts';
 
@@ -39,6 +40,11 @@ function maskedFrame(opcode: number, payload: Buffer, fin = true): Buffer {
   header[1]! |= 0b1000_0000;
   const key = Buffer.from('37fa213d', 'hex');
   return Buffer.concat([header, key, payload.map((byte, i) => byte ^ key[i % 4]!)]);
+}
+
+/** The unmasked close frame the server sends. */
+function closeFrame(code: number, reason = ''): Buffer {
+  return encodeServerFrame(0x8, closePayload(code, reason));
 }
 
 /** Reads from the socket until at least `byteCount` bytes have arrived. Fails if that takes over a second. */
@@ -274,7 +280,7 @@ describe('server', { timeout: 5_000 }, () => {
     assert.deepEqual(await receive(socket, 7), Buffer.from('810548656c6c6f', 'hex'));
   });
 
-  test('closes the connection on a ping with a payload over 125 bytes', async (t) => {
+  test('closes with 1002 on a ping with a payload over 125 bytes', async (t) => {
     const { port, logged } = await startServer(t);
     const socket = await openSocket(t, port);
 
@@ -282,8 +288,8 @@ describe('server', { timeout: 5_000 }, () => {
     await once(socket, 'data');
     socket.write(maskedFrame(0x9, Buffer.alloc(126)));
 
-    assert.equal(await text(socket), '');
-    assert.equal(logged.at(-1), 'closing: a control frame payload is over 125 bytes');
+    assert.deepEqual(await buffer(socket), closeFrame(1002, 'a control frame payload is over 125 bytes'));
+    assert.equal(logged.at(-1), 'closing with 1002: a control frame payload is over 125 bytes');
   });
 
   test('echoes a fragmented message as one message', async (t) => {
@@ -313,7 +319,7 @@ describe('server', { timeout: 5_000 }, () => {
     assert.deepEqual(await receive(socket, pong.length + echo.length), Buffer.concat([pong, echo]));
   });
 
-  test('closes the connection on a continuation frame with no message to continue', async (t) => {
+  test('closes with 1002 on a continuation frame with no message to continue', async (t) => {
     const { port, logged } = await startServer(t);
     const socket = await openSocket(t, port);
 
@@ -321,8 +327,8 @@ describe('server', { timeout: 5_000 }, () => {
     await once(socket, 'data');
     socket.write(maskedFrame(0x0, Buffer.from('lo')));
 
-    assert.equal(await text(socket), '');
-    assert.equal(logged.at(-1), 'closing: a continuation frame has no message to continue');
+    assert.deepEqual(await buffer(socket), closeFrame(1002, 'a continuation frame has no message to continue'));
+    assert.equal(logged.at(-1), 'closing with 1002: a continuation frame has no message to continue');
   });
 
   test('echoes a text message in valid UTF-8', async (t) => {
@@ -349,7 +355,7 @@ describe('server', { timeout: 5_000 }, () => {
     assert.deepEqual(await receive(socket, 4), Buffer.from('8102ceba', 'hex'));
   });
 
-  test('closes the connection on a text message that is not valid UTF-8', async (t) => {
+  test('closes with 1007 on a text message that is not valid UTF-8', async (t) => {
     const { port, logged } = await startServer(t);
     const socket = await openSocket(t, port);
 
@@ -357,11 +363,11 @@ describe('server', { timeout: 5_000 }, () => {
     await once(socket, 'data');
     socket.write(maskedFrame(0x1, Buffer.from('cebaff', 'hex')));
 
-    assert.equal(await text(socket), '');
-    assert.equal(logged.at(-1), 'closing: a text message is not valid UTF-8');
+    assert.deepEqual(await buffer(socket), closeFrame(1007, 'a text message is not valid UTF-8'));
+    assert.equal(logged.at(-1), 'closing with 1007: a text message is not valid UTF-8');
   });
 
-  test('closes the connection on an unmasked frame and ignores what follows it', async (t) => {
+  test('closes with 1002 on an unmasked frame and ignores what follows it', async (t) => {
     const { port, logged } = await startServer(t);
     const socket = await openSocket(t, port);
 
@@ -369,8 +375,115 @@ describe('server', { timeout: 5_000 }, () => {
     await once(socket, 'data');
     socket.write(Buffer.concat([Buffer.from('810548656c6c6f', 'hex'), HELLO_FRAME]));
 
-    assert.equal(await text(socket), '');
-    assert.equal(logged.at(-1), 'closing: client frames must be masked');
+    assert.deepEqual(await buffer(socket), closeFrame(1002, 'client frames must be masked'));
+    assert.equal(logged.at(-1), 'closing with 1002: client frames must be masked');
+  });
+
+  test('answers a close frame with the same code, then closes the connection', async (t) => {
+    const { port, logged } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    socket.write(maskedFrame(0x8, Buffer.from('03e8', 'hex')));
+
+    assert.deepEqual(await buffer(socket), Buffer.from('880203e8', 'hex'));
+    assert.equal(logged.at(-1), 'client closed with 1000');
+  });
+
+  test('answers a close frame with no payload with 1000', async (t) => {
+    const { port, logged } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    socket.write(maskedFrame(0x8, Buffer.alloc(0)));
+
+    assert.deepEqual(await buffer(socket), closeFrame(1000));
+    assert.equal(logged.at(-1), 'client closed with no code');
+  });
+
+  test('echoes the code of a close frame but not its reason', async (t) => {
+    const { port, logged } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    socket.write(maskedFrame(0x8, closePayload(1001, 'going away')));
+
+    assert.deepEqual(await buffer(socket), closeFrame(1001));
+    assert.equal(logged.at(-1), "client closed with 1001: 'going away'");
+  });
+
+  test('ignores frames that follow a close frame', async (t) => {
+    const { port } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    socket.write(Buffer.concat([maskedFrame(0x8, closePayload(1000)), HELLO_FRAME]));
+
+    assert.deepEqual(await buffer(socket), closeFrame(1000));
+  });
+
+  test('closes with 1002 on a close frame with a code that must not be sent', async (t) => {
+    const { port, logged } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    socket.write(maskedFrame(0x8, closePayload(1005)));
+
+    assert.deepEqual(await buffer(socket), closeFrame(1002, 'the close code 1005 is not allowed'));
+    assert.equal(logged.at(-1), 'closing with 1002: the close code 1005 is not allowed');
+  });
+
+  test('closes with 1007 on a close frame whose reason is not valid UTF-8', async (t) => {
+    const { port } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    socket.write(maskedFrame(0x8, Buffer.from('03e8cebaff', 'hex')));
+
+    assert.deepEqual(await buffer(socket), closeFrame(1007, 'the close reason is not valid UTF-8'));
+  });
+
+  test('logs a client that disconnects without a close frame', async (t) => {
+    const { port, logged } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    socket.end();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    assert.equal(logged.at(-1), 'client disconnected without a close frame (1006)');
+  });
+
+  test('logs a client whose connection is reset, as when its process is killed', async (t) => {
+    const { port, logged } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    socket.resetAndDestroy();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    assert.equal(logged.at(-1), 'client disconnected without a close frame (1006)');
+  });
+
+  test('does not report a closing handshake as a disconnect', async (t) => {
+    const { port, logged } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    socket.write(maskedFrame(0x8, closePayload(1000)));
+    await buffer(socket);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    assert.equal(logged.at(-1), 'client closed with 1000');
   });
 
   test('answers a plain HTTP request with 400 and closes', async (t) => {

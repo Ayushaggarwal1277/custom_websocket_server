@@ -171,4 +171,35 @@ describe('createMessageAssembler', () => {
       assert.equal(result?.status, 'complete');
     });
   });
+
+  describe('close codes', () => {
+    const cases: [name: string, frames: [boolean, number, Buffer][], code: number][] = [
+      ['a continuation frame with no message', [[true, 0x0, Buffer.from('lo')]], 1002],
+      [
+        'a new message before the last one finished',
+        [
+          [false, 0x1, Buffer.from('Hel')],
+          [true, 0x1, Buffer.from('Hello')],
+        ],
+        1002,
+      ],
+      [
+        'a message over 16 MiB',
+        [
+          [false, 0x2, Buffer.alloc(16 * 1024 * 1024)],
+          [true, 0x0, Buffer.alloc(1)],
+        ],
+        1009,
+      ],
+      ['invalid UTF-8', [[true, 0x1, Buffer.from('cebaff', 'hex')]], 1007],
+    ];
+    for (const [name, frames, code] of cases) {
+      test(`rejects ${name} with close code ${code}`, () => {
+        const result = assembleAll(frames).at(-1);
+
+        assert.equal(result?.status, 'rejected');
+        assert.equal(result?.status === 'rejected' && result.code, code);
+      });
+    }
+  });
 });

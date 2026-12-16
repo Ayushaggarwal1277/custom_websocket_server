@@ -1,3 +1,4 @@
+import { CloseCode, reject, type Rejection } from './close.ts';
 import { Opcode } from './opcodes.ts';
 
 /** Everything a frame says about its payload (RFC 6455 section 5.2). */
@@ -54,7 +55,7 @@ export function parseFrameHeader(data: Buffer): HeaderResult {
 export type FrameResult =
   /** Once the header has arrived, `needed` is how many bytes the whole frame takes, counted from its start. */
   | { status: 'incomplete'; needed?: number }
-  | { status: 'rejected'; reason: string }
+  | Rejection
   /** `rest` is whatever follows the frame, such as the start of the next one. */
   | { status: 'complete'; header: FrameHeader; payload: Buffer; rest: Buffer };
 
@@ -78,18 +79,18 @@ const KNOWN_OPCODES: ReadonlySet<number> = new Set(Object.values(Opcode));
 export function parseClientFrame(data: Buffer): FrameResult {
   const result = parseFrameHeader(data);
   if (result.status === 'incomplete') return result;
-  if (result.status === 'malformed') return { status: 'rejected', reason: 'the payload length is invalid' };
+  if (result.status === 'malformed') return reject(CloseCode.ProtocolError, 'the payload length is invalid');
 
   // All of these are known from the header, so don't wait for a payload we won't use.
   const { header, rest: body } = result;
-  if (!header.masked) return { status: 'rejected', reason: 'client frames must be masked' };
-  if (!KNOWN_OPCODES.has(header.opcode)) return { status: 'rejected', reason: 'the opcode is unknown' };
-  if (header.payloadLength > MAX_PAYLOAD_BYTES) return { status: 'rejected', reason: 'the payload is too large' };
+  if (!header.masked) return reject(CloseCode.ProtocolError, 'client frames must be masked');
+  if (!KNOWN_OPCODES.has(header.opcode)) return reject(CloseCode.ProtocolError, 'the opcode is unknown');
+  if (header.payloadLength > MAX_PAYLOAD_BYTES) return reject(CloseCode.MessageTooBig, 'the payload is too large');
   if (isControlFrame(header.opcode)) {
     if (header.payloadLength > MAX_CONTROL_PAYLOAD_BYTES) {
-      return { status: 'rejected', reason: 'a control frame payload is over 125 bytes' };
+      return reject(CloseCode.ProtocolError, 'a control frame payload is over 125 bytes');
     }
-    if (!header.fin) return { status: 'rejected', reason: 'a control frame is fragmented' };
+    if (!header.fin) return reject(CloseCode.ProtocolError, 'a control frame is fragmented');
   }
 
   const end = MASKING_KEY_BYTES + header.payloadLength;

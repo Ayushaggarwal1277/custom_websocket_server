@@ -1,5 +1,6 @@
 import { createServer, type Server, type Socket } from 'node:net';
 import { inspect } from 'node:util';
+import { CloseCode, closePayload, parseClosePayload, type Rejection } from './close.ts';
 import { encodeServerFrame, isControlFrame, parseClientFrame, type FrameHeader } from './frame.ts';
 import { acceptanceResponse, checkUpgrade, rejectionResponse, type RejectionCode } from './handshake.ts';
 import { parseHttpRequest, type HttpRequest } from './http-request.ts';
@@ -61,10 +62,19 @@ function readFrames(socket: Socket, early: Buffer, log: ServerOptions['log']): v
   let needed = 0;
   const assemble = createMessageAssembler();
 
-  const fail = (reason: string): void => {
+  /** Set once we send a close frame, so the end of the connection isn't reported as a disconnect. */
+  let closing = false;
+
+  // Sends a close frame, then closes the TCP connection. Nothing the client sends after it is read.
+  const close = (code: number, reason = ''): void => {
+    closing = true;
     socket.off('data', onData);
-    log(`closing: ${reason}`);
-    socket.end();
+    socket.end(encodeServerFrame(Opcode.Close, closePayload(code, reason)));
+  };
+
+  const fail = ({ code, reason }: Rejection): void => {
+    log(`closing with ${code}: ${reason}`);
+    close(code, reason);
   };
 
   const onData = (chunk: Buffer): void => {
@@ -85,7 +95,7 @@ function readFrames(socket: Socket, early: Buffer, log: ServerOptions['log']): v
         return;
       }
       if (result.status === 'rejected') {
-        fail(result.reason);
+        fail(result);
         return;
       }
 
@@ -93,6 +103,17 @@ function readFrames(socket: Socket, early: Buffer, log: ServerOptions['log']): v
       log(describeFrame(header, payload));
       received = rest;
 
+      if (header.opcode === Opcode.Close) {
+        const closing = parseClosePayload(payload);
+        if (closing.status === 'rejected') {
+          fail(closing);
+        } else {
+          log(describeClose(closing.code, closing.reason));
+          // Echo the client's code. With no code, 1000 says the close was normal.
+          close(closing.code ?? CloseCode.Normal);
+        }
+        return;
+      }
       // Control frames can arrive between the fragments of a message, so answer them at once.
       if (isControlFrame(header.opcode)) {
         answerControlFrame(socket, header.opcode, payload);
@@ -100,19 +121,29 @@ function readFrames(socket: Socket, early: Buffer, log: ServerOptions['log']): v
       }
       const message = assemble(header, payload);
       if (message.status === 'rejected') {
-        fail(message.reason);
+        fail(message);
         return;
       }
       if (message.status === 'complete') socket.write(encodeServerFrame(message.opcode, message.payload));
     }
   };
   socket.on('data', onData);
+  // A client that is killed, or loses its network, never sends a close frame. TCP just ends or is reset.
+  socket.on('close', () => {
+    if (!closing) log('client disconnected without a close frame (1006)');
+  });
   onData(early);
 }
 
 /** Answers pings. A pong needs no answer, since we never send pings. */
 function answerControlFrame(socket: Socket, opcode: number, payload: Buffer): void {
   if (opcode === Opcode.Ping) socket.write(encodeServerFrame(Opcode.Pong, payload));
+}
+
+function describeClose(code: number | undefined, reason: string): string {
+  if (code === undefined) return 'client closed with no code';
+  // The reason comes from the client, so `inspect` escapes any control characters in it.
+  return reason ? `client closed with ${code}: ${inspect(reason)}` : `client closed with ${code}`;
 }
 
 function describeFrame({ fin, rsv, opcode, masked, payloadLength }: FrameHeader, payload: Buffer): string {
