@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { MAX_PAYLOAD_BYTES, type FrameHeader } from './frame.ts';
 import { Opcode } from './opcodes.ts';
 
@@ -36,6 +37,11 @@ export function createMessageAssembler(): (header: FrameHeader, payload: Buffer)
 
     const { opcode, fragments } = message;
     message = undefined;
-    return { status: 'complete', opcode, payload: Buffer.concat(fragments) };
+    const whole = Buffer.concat(fragments);
+    // Checked only once the message is whole, because a character can be split across fragments.
+    if (opcode === Opcode.Text && !isUtf8(whole)) {
+      return { status: 'rejected', reason: 'a text message is not valid UTF-8' };
+    }
+    return { status: 'complete', opcode, payload: whole };
   };
 }

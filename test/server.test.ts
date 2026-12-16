@@ -285,6 +285,42 @@ describe('server', { timeout: 5_000 }, () => {
     assert.equal(logged.at(-1), 'closing: a continuation frame has no message to continue');
   });
 
+  test('echoes a text message in valid UTF-8', async (t) => {
+    const { port } = await startServer(t);
+    const socket = await openSocket(t, port);
+    const kosme = Buffer.from('cebae1bdb9cf83cebcceb5', 'hex');
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    socket.write(maskedFrame(0x1, kosme));
+
+    assert.deepEqual(await receive(socket, 13), encodeServerFrame(0x1, kosme));
+  });
+
+  test('echoes a character that is split across two fragments', async (t) => {
+    const { port } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    socket.write(maskedFrame(0x1, Buffer.from('ce', 'hex'), false));
+    socket.write(maskedFrame(0x0, Buffer.from('ba', 'hex')));
+
+    assert.deepEqual(await receive(socket, 4), Buffer.from('8102ceba', 'hex'));
+  });
+
+  test('closes the connection on a text message that is not valid UTF-8', async (t) => {
+    const { port, logged } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    socket.write(maskedFrame(0x1, Buffer.from('cebaff', 'hex')));
+
+    assert.equal(await text(socket), '');
+    assert.equal(logged.at(-1), 'closing: a text message is not valid UTF-8');
+  });
+
   test('closes the connection on an unmasked frame and ignores what follows it', async (t) => {
     const { port, logged } = await startServer(t);
     const socket = await openSocket(t, port);

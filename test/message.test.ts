@@ -90,4 +90,56 @@ describe('createMessageAssembler', () => {
 
     assert.equal(results.at(-1)?.status, 'complete');
   });
+
+  describe('text messages', () => {
+    const hex = (value: string) => Buffer.from(value.replaceAll(' ', ''), 'hex');
+
+    test('accepts valid UTF-8: "κόσμε" in Greek', () => {
+      const [result] = assembleAll([[true, 0x1, hex('ce ba e1 bd b9 cf 83 ce bc ce b5')]]);
+
+      assert.equal(result?.status, 'complete');
+    });
+
+    test('accepts a character split across two fragments', () => {
+      const results = assembleAll([
+        [false, 0x1, hex('ce')],
+        [true, 0x0, hex('ba')],
+      ]);
+
+      assert.deepEqual(results.at(-1), { status: 'complete', opcode: 0x1, payload: hex('ce ba') });
+    });
+
+    const invalid: [name: string, bytes: string][] = [
+      ['the byte ff, which never appears in UTF-8', 'ce ba ff'],
+      ['a message that ends in the middle of a character', 'ce ba ce'],
+      ['an overlong encoding of "/"', 'c0 af'],
+      ['a UTF-16 surrogate', 'ed a0 80'],
+      ['a code point above U+10FFFF', 'f4 90 80 80'],
+    ];
+    for (const [name, bytes] of invalid) {
+      test(`rejects ${name}`, () => {
+        const [result] = assembleAll([[true, 0x1, hex(bytes)]]);
+
+        assert.equal(result?.status, 'rejected');
+      });
+    }
+
+    test('rejects invalid UTF-8 that is split across fragments', () => {
+      const results = assembleAll([
+        [false, 0x1, hex('ce')],
+        [true, 0x0, hex('ff')],
+      ]);
+
+      assert.deepEqual(
+        results.map((result) => result.status),
+        ['partial', 'rejected'],
+      );
+    });
+
+    test('does not check binary messages', () => {
+      const [result] = assembleAll([[true, 0x2, hex('ce ba ff')]]);
+
+      assert.equal(result?.status, 'complete');
+    });
+  });
 });
