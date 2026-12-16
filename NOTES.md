@@ -201,3 +201,25 @@ pong out: 8a 05 48 65 6c 6c 6f               (unmasked, "Hello")
 **Not done yet:** We don't check that text messages are valid UTF-8 (Step 9), and the RSV bits aren't checked. Errors still close the TCP connection without a close frame (Step 10).
 
 **Where:** `createMessageAssembler` in `src/message.ts`, the opcode check in `src/frame.ts`, and `readFrames` in `src/server.ts`
+
+## Step 9: Validate UTF-8 in text messages
+
+**The need:** A text message promises the receiver a string. If its bytes aren't valid UTF-8, the receiver can't turn them into text without guessing or losing data. The RFC says to close the connection instead of passing broken text along.
+
+**What we did:** When a text message is complete, the assembler checks that the whole message is valid UTF-8. If it isn't, the server closes the connection. Binary messages are not checked.
+
+```
+ce ba e1 bd b9 cf 83 ce bc ce b5   "κόσμε"   valid, echoed
+ce ba ff                           ff never appears in UTF-8, so the connection closes
+ce | ba                            one character split across two fragments: valid once joined
+```
+
+**Why we did it this way:**
+- In UTF-8 a character takes 1 to 4 bytes, and a fragment boundary can fall in the middle of one. A fragment on its own can look broken when the message is fine, so we check the message only once it is whole.
+- Checking whole messages needs no extra state. The cost is that a bad byte in the first fragment is only found when the last one arrives, but the 16 MiB limit caps how much we hold before we check. Checking fragment by fragment, while tracking a split character, would find it sooner.
+- Node's `isUtf8` checks the strict rules as well as the obvious ones. The tests show it rejects overlong encodings (`c0 af` for "/"), UTF-16 surrogates (`ed a0 80`) and code points above U+10FFFF (`f4 90 80 80`). A loose checker that accepts these can let one string mean two different things.
+- Binary messages carry any bytes, so `ff` is fine there.
+
+**Not done yet:** The connection closes without a close frame, so the client isn't told why. Step 10 sends code 1007.
+
+**Where:** the end of `createMessageAssembler` in `src/message.ts`
