@@ -156,3 +156,24 @@ Hello as a server frame:  81 05 48 65 6c 6c 6f
 **Not done yet:** A message split into fragments comes back wrong: only the first fragment is echoed, as if it were the whole message, and the continuation frames (opcode 0x0) are dropped. Step 8 joins the fragments first. Pings get no pong until Step 7.
 
 **Where:** `encodeServerFrame` in `src/frame.ts`, and `readFrames` in `src/server.ts`
+
+## Step 7: Answer pings
+
+**The need:** A connection can sit quiet for a long time, and neither side can tell whether the other is still there. A client checks by sending a ping. If no pong comes back, it assumes the server is gone and drops the connection.
+
+**What we did:** The server answers every ping (0x9) with a pong (0xA) carrying the same payload, and ignores pongs. It closes the connection on a control frame with a payload over 125 bytes, or one that is fragmented.
+
+```
+ping in:  89 85 37 fa 21 3d 7f 9f 4d 51 58   (masked, "Hello")
+pong out: 8a 05 48 65 6c 6c 6f               (unmasked, "Hello")
+```
+
+**Why we did it this way:**
+- The pong carries the ping's payload unchanged, so the client can match each pong to its ping. websocat, for example, puts a counter in the payload and uses it to measure the round trip.
+- A pong we didn't ask for gets no reply. We never send pings, so every pong is unsolicited. The RFC allows a client to send one as a heartbeat that needs no answer.
+- Control frames (opcodes 0x8 to 0xF) must be at most 125 bytes and never fragmented. That way one can always slip in between the fragments of a long message, which Step 8 relies on. We check this from the header, like the mask, without waiting for the payload.
+- Replies now go through a `reply` function with one `switch`, so the server's answer to each opcode is in one place.
+
+**Not done yet:** An oversized or fragmented control frame closes the TCP connection without a close frame. Step 10 adds status code 1002.
+
+**Where:** `isControlFrame` and `parseClientFrame` in `src/frame.ts`, and `reply` in `src/server.ts`
