@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
-import { connect, type AddressInfo } from 'node:net';
+import { on, once } from 'node:events';
+import { connect, type AddressInfo, type Socket } from 'node:net';
 import { text } from 'node:stream/consumers';
 import { describe, test, type TestContext } from 'node:test';
+import { encodeServerFrame } from '../src/frame.ts';
 import { createWebSocketServer } from '../src/server.ts';
 
 async function startServer(t: TestContext) {
@@ -29,6 +30,27 @@ const UPGRADE_REQUEST =
 /** The masked "Hello" text frame from RFC 6455 section 5.7. */
 const HELLO_FRAME = Buffer.from('818537fa213d7f9f4d5158', 'hex');
 const HELLO_LOG = "frame: FIN=1 RSV=000 opcode=0x1 MASK=1 length=5 payload='Hello'";
+
+/** Builds the frame a client would send: the server's encoding, plus the MASK bit and a masking key. */
+function maskedFrame(opcode: number, payload: Buffer): Buffer {
+  const unmasked = encodeServerFrame(opcode, payload);
+  const header = Buffer.from(unmasked.subarray(0, unmasked.length - payload.length));
+  header[1]! |= 0b1000_0000;
+  const key = Buffer.from('37fa213d', 'hex');
+  return Buffer.concat([header, key, payload.map((byte, i) => byte ^ key[i % 4]!)]);
+}
+
+/** Reads from the socket until at least `byteCount` bytes have arrived. Fails if that takes over a second. */
+async function receive(socket: Socket, byteCount: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let length = 0;
+  for await (const [chunk] of on(socket, 'data', { signal: AbortSignal.timeout(1_000) })) {
+    chunks.push(chunk);
+    length += chunk.length;
+    if (length >= byteCount) break;
+  }
+  return Buffer.concat(chunks);
+}
 
 describe('server', { timeout: 5_000 }, () => {
   test('logs the request a client sends', async (t) => {
@@ -138,6 +160,55 @@ describe('server', { timeout: 5_000 }, () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
 
     assert.match(logged.at(-1) ?? '', /payload='\\x1B\[2J'$/);
+  });
+
+  test('echoes a text message back unmasked', async (t) => {
+    const { port } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    socket.write(HELLO_FRAME);
+
+    assert.deepEqual(await receive(socket, 7), Buffer.from('810548656c6c6f', 'hex'));
+  });
+
+  test('echoes a binary message with the binary opcode', async (t) => {
+    const { port } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    socket.write(maskedFrame(0x2, Buffer.from('0001ff800a', 'hex')));
+
+    assert.deepEqual(await receive(socket, 7), Buffer.from('82050001ff800a', 'hex'));
+  });
+
+  for (const payloadLength of [200, 70_000]) {
+    test(`echoes a message of ${payloadLength} bytes`, async (t) => {
+      const { port } = await startServer(t);
+      const socket = await openSocket(t, port);
+      const payload = Buffer.alloc(payloadLength, 'a');
+
+      socket.write(UPGRADE_REQUEST);
+      await once(socket, 'data');
+      socket.write(maskedFrame(0x1, payload));
+      const expected = encodeServerFrame(0x1, payload);
+
+      assert.deepEqual(await receive(socket, expected.length), expected);
+    });
+  }
+
+  test('does not echo frames that are neither text nor binary', async (t) => {
+    const { port } = await startServer(t);
+    const socket = await openSocket(t, port);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    // An unsolicited pong gets no reply, so the first bytes back are the echo of the text frame after it.
+    socket.write(Buffer.concat([maskedFrame(0xa, Buffer.from('ping?')), HELLO_FRAME]));
+
+    assert.deepEqual(await receive(socket, 7), Buffer.from('810548656c6c6f', 'hex'));
   });
 
   test('closes the connection on an unmasked frame and ignores what follows it', async (t) => {

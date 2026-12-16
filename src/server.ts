@@ -1,6 +1,6 @@
 import { createServer, type Server, type Socket } from 'node:net';
 import { inspect } from 'node:util';
-import { parseClientFrame, type FrameHeader } from './frame.ts';
+import { encodeServerFrame, parseClientFrame, type FrameHeader } from './frame.ts';
 import { acceptanceResponse, checkUpgrade, rejectionResponse, type RejectionCode } from './handshake.ts';
 import { parseHttpRequest, type HttpRequest } from './http-request.ts';
 import { Opcode } from './opcodes.ts';
@@ -69,6 +69,10 @@ function readFrames(socket: Socket, early: Buffer, log: ServerOptions['log']): v
         return;
       }
       log(describeFrame(result.header, result.payload));
+      const { opcode } = result.header;
+      if (opcode === Opcode.Text || opcode === Opcode.Binary) {
+        socket.write(encodeServerFrame(opcode, result.payload));
+      }
       received = result.rest;
     }
   };

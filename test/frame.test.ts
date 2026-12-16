@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { parseClientFrame, parseFrameHeader } from '../src/frame.ts';
+import { encodeServerFrame, parseClientFrame, parseFrameHeader } from '../src/frame.ts';
 
 function bytes(hex: string): Buffer {
   return Buffer.from(hex.replaceAll(' ', ''), 'hex');
@@ -146,5 +146,45 @@ describe('parseClientFrame', () => {
 
   test('waits for a payload of exactly 16 MiB', () => {
     assert.equal(parseClientFrame(bytes('82 ff 00 00 00 00 01 00 00 00')).status, 'incomplete');
+  });
+});
+
+describe('encodeServerFrame', () => {
+  test('encodes the unmasked "Hello" frame from RFC 6455 section 5.7', () => {
+    assert.deepEqual(encodeServerFrame(0x1, Buffer.from('Hello')), bytes('81 05 48 65 6c 6c 6f'));
+  });
+
+  test('keeps the opcode it is given', () => {
+    assert.deepEqual(encodeServerFrame(0x2, bytes('00 ff')), bytes('82 02 00 ff'));
+  });
+
+  test('encodes an empty payload', () => {
+    assert.deepEqual(encodeServerFrame(0x1, Buffer.alloc(0)), bytes('81 00'));
+  });
+
+  const lengths: [name: string, payloadLength: number, header: string][] = [
+    ['the largest 7 bit length', 125, '82 7d'],
+    ['the smallest 16 bit length', 126, '82 7e 00 7e'],
+    ['the largest 16 bit length', 65_535, '82 7e ff ff'],
+    ['the smallest 64 bit length', 65_536, '82 7f 00 00 00 00 00 01 00 00'],
+  ];
+  for (const [name, payloadLength, header] of lengths) {
+    test(`uses ${name} for a payload of ${payloadLength} bytes`, () => {
+      const payload = Buffer.alloc(payloadLength, 0xab);
+      const frame = encodeServerFrame(0x2, payload);
+
+      assert.deepEqual(frame.subarray(0, bytes(header).length), bytes(header));
+      assert.deepEqual(frame.subarray(bytes(header).length), payload);
+    });
+  }
+
+  test('produces frames that parseFrameHeader reads back', () => {
+    for (const payloadLength of [0, 5, 125, 126, 300, 65_535, 65_536, 70_000]) {
+      const result = parseFrameHeader(encodeServerFrame(0x1, Buffer.alloc(payloadLength)));
+
+      assert.equal(result.status, 'complete');
+      assert.deepEqual(result.header, { fin: true, rsv: 0, opcode: 0x1, masked: false, payloadLength });
+      assert.equal(result.rest.length, payloadLength);
+    }
   });
 });

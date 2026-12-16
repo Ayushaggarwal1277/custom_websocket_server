@@ -79,6 +79,31 @@ export function parseClientFrame(data: Buffer): FrameResult {
   return { status: 'complete', header, payload, rest: body.subarray(end) };
 }
 
+const LARGEST_16_BIT_LENGTH = 0xffff;
+
+/**
+ * Builds a frame to send to a client: FIN set, unmasked, and the shortest length encoding that fits.
+ * Servers must not mask their frames, so there is no masking key.
+ */
+export function encodeServerFrame(opcode: number, payload: Buffer): Buffer {
+  let header: Buffer;
+  if (payload.length < LENGTH_IN_16_BITS) {
+    header = Buffer.alloc(2);
+    header.writeUInt8(payload.length, 1);
+  } else if (payload.length <= LARGEST_16_BIT_LENGTH) {
+    header = Buffer.alloc(4);
+    header.writeUInt8(LENGTH_IN_16_BITS, 1);
+    header.writeUInt16BE(payload.length, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header.writeUInt8(LENGTH_IN_64_BITS, 1);
+    header.writeBigUInt64BE(BigInt(payload.length), 2);
+  }
+  // FIN in the top bit, the RSV bits left at 0, then the opcode. The MASK bit in byte 2 stays 0.
+  header.writeUInt8(0b1000_0000 | opcode, 0);
+  return Buffer.concat([header, payload]);
+}
+
 /** XORs each byte with the key byte at position i mod 4 (RFC 6455 section 5.3). */
 function unmask(masked: Buffer, key: Buffer): Buffer {
   const payload = Buffer.from(masked);
