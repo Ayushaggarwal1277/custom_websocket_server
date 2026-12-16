@@ -104,13 +104,13 @@ function readFrames(socket: Socket, early: Buffer, log: ServerOptions['log']): v
       received = rest;
 
       if (header.opcode === Opcode.Close) {
-        const closing = parseClosePayload(payload);
-        if (closing.status === 'rejected') {
-          fail(closing);
+        const clientClose = parseClosePayload(payload);
+        if (clientClose.status === 'rejected') {
+          fail(clientClose);
         } else {
-          log(describeClose(closing.code, closing.reason));
+          log(describeClose(clientClose.code, clientClose.reason));
           // Echo the client's code. With no code, 1000 says the close was normal.
-          close(closing.code ?? CloseCode.Normal);
+          close(clientClose.code ?? CloseCode.Normal);
         }
         return;
       }
