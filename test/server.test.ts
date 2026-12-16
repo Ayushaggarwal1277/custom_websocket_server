@@ -150,6 +150,20 @@ describe('server', { timeout: 5_000 }, () => {
     assert.deepEqual(logged.slice(-3), [HELLO_LOG, HELLO_LOG, HELLO_LOG]);
   });
 
+  test('echoes a large frame that arrives in many pieces', async (t) => {
+    const { port } = await startServer(t);
+    const socket = await openSocket(t, port);
+    const payload = Buffer.alloc(1024 * 1024, 'a');
+    const frame = maskedFrame(0x2, payload);
+
+    socket.write(UPGRADE_REQUEST);
+    await once(socket, 'data');
+    for (let start = 0; start < frame.length; start += 4096) socket.write(frame.subarray(start, start + 4096));
+    const expected = encodeServerFrame(0x2, payload);
+
+    assert.deepEqual(await receive(socket, expected.length), expected);
+  });
+
   test('escapes control characters in the payload it logs', async (t) => {
     const { port, logged } = await startServer(t);
     const socket = await openSocket(t, port);

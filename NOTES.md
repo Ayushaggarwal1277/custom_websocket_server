@@ -244,3 +244,27 @@ ce ba | ce           rejected at the last fragment: a character is left unfinish
 - `TextDecoder` is imported from `node:util` because, with our TypeScript settings, the global one can't be used as a type.
 
 **Where:** `createMessageAssembler` and `continuesValidUtf8` in `src/message.ts`
+
+## Improvement: Stop copying a large frame on every chunk
+
+**The need:** `readFrames` joined each new chunk onto everything received before it with `Buffer.concat`. That copies all the bytes so far, every time. A 16 MiB frame arriving in 64 KiB chunks is 256 chunks, so the server copied about 2 GiB to read 16 MiB. The work grows with the square of the frame size, so one client sending large frames could keep the CPU busy.
+
+**What we did:** Once a frame's header has arrived, `parseClientFrame` reports how many bytes the whole frame takes (`needed`). `readFrames` keeps new chunks in a list with a running count, and joins and parses them only when the count reaches `needed`.
+
+```
+before: chunk 1 → join, parse    chunk 2 → join, parse   ...  chunk 256 → join, parse   (256 copies)
+after:  chunk 1 → join, parse: needs 16 MiB    chunks 2-255 → wait    chunk 256 → join, parse   (2 copies)
+```
+
+| 16 MiB frame in 64 KiB writes | before | after |
+|---|---|---|
+| time until the echo arrives | about 650 ms | about 110 ms |
+
+**Why we did it this way:**
+- Only the header tells us the frame's length, so until it arrives (at most 14 bytes) we still join and parse every chunk. That is cheap, because there are only a few bytes.
+- `parseClientFrame` still knows nothing about sockets. It only adds a number to its answer, so the frame tests check it with no network.
+- The fragment list in the assembler already copied each byte once, so it didn't need this.
+
+**Not done yet:** After a frame, the bytes left over are a view into the joined buffer, which keeps the whole buffer in memory. A client that sends a 16 MiB frame plus one byte of the next one, then goes quiet, keeps 16 MiB alive on the server until more data arrives.
+
+**Where:** the `needed` field in `parseClientFrame` (`src/frame.ts`), and `onData` in `readFrames` (`src/server.ts`)

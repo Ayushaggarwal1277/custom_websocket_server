@@ -119,6 +119,22 @@ describe('parseClientFrame', () => {
     assert.equal(parseClientFrame(full).status, 'complete');
   });
 
+  test('says how many bytes the frame needs once the header has arrived', () => {
+    const full = bytes(HELLO);
+
+    assert.deepEqual(parseClientFrame(full.subarray(0, 2)), { status: 'incomplete', needed: 11 });
+    assert.deepEqual(parseClientFrame(full.subarray(0, 10)), { status: 'incomplete', needed: 11 });
+  });
+
+  test('counts a 16 bit length field in the bytes needed', () => {
+    assert.deepEqual(parseClientFrame(bytes('82 fe 00 7e')), { status: 'incomplete', needed: 4 + 4 + 126 });
+  });
+
+  test('cannot say how many bytes are needed before the header has arrived', () => {
+    assert.deepEqual(parseClientFrame(bytes('82')), { status: 'incomplete' });
+    assert.deepEqual(parseClientFrame(bytes('82 fe 00')), { status: 'incomplete' });
+  });
+
   test('leaves the bytes of the next frame alone', () => {
     const { payload, rest } = parseCompleteFrame(`${HELLO} 82 80 01`);
 

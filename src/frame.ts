@@ -52,7 +52,8 @@ export function parseFrameHeader(data: Buffer): HeaderResult {
 }
 
 export type FrameResult =
-  | { status: 'incomplete' }
+  /** Once the header has arrived, `needed` is how many bytes the whole frame takes, counted from its start. */
+  | { status: 'incomplete'; needed?: number }
   | { status: 'rejected'; reason: string }
   /** `rest` is whatever follows the frame, such as the start of the next one. */
   | { status: 'complete'; header: FrameHeader; payload: Buffer; rest: Buffer };
@@ -92,7 +93,7 @@ export function parseClientFrame(data: Buffer): FrameResult {
   }
 
   const end = MASKING_KEY_BYTES + header.payloadLength;
-  if (body.length < end) return { status: 'incomplete' };
+  if (body.length < end) return { status: 'incomplete', needed: data.length - body.length + end };
 
   const key = body.subarray(0, MASKING_KEY_BYTES);
   const payload = unmask(body.subarray(MASKING_KEY_BYTES, end), key);

@@ -53,7 +53,12 @@ function handleConnection(socket: Socket, log: ServerOptions['log']): void {
 
 /** Takes over the connection once the handshake is done. `early` is any bytes that came with the request. */
 function readFrames(socket: Socket, early: Buffer, log: ServerOptions['log']): void {
-  let received: Buffer = Buffer.alloc(0);
+  // Joining every chunk onto the bytes before it would copy a large frame again and again. Instead the
+  // chunks wait here, and are joined once there are enough bytes to finish the frame at the front.
+  let chunks: Buffer[] = [];
+  let buffered = 0;
+  /** How many bytes the frame at the front takes, once its header has arrived. Until then, 0. */
+  let needed = 0;
   const assemble = createMessageAssembler();
 
   const fail = (reason: string): void => {
@@ -63,12 +68,20 @@ function readFrames(socket: Socket, early: Buffer, log: ServerOptions['log']): v
   };
 
   const onData = (chunk: Buffer): void => {
-    received = Buffer.concat([received, chunk]);
+    chunks.push(chunk);
+    buffered += chunk.length;
+    if (buffered < needed) return;
+    let received: Buffer = Buffer.concat(chunks, buffered);
 
     // One chunk can hold several frames, so keep going until only part of one is left.
     while (true) {
       const result = parseClientFrame(received);
-      if (result.status === 'incomplete') return;
+      if (result.status === 'incomplete') {
+        chunks = [received];
+        buffered = received.length;
+        needed = result.needed ?? 0;
+        return;
+      }
       if (result.status === 'rejected') {
         fail(result.reason);
         return;
