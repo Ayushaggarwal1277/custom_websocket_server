@@ -177,3 +177,27 @@ pong out: 8a 05 48 65 6c 6c 6f               (unmasked, "Hello")
 **Not done yet:** An oversized or fragmented control frame closes the TCP connection without a close frame. Step 10 adds status code 1002.
 
 **Where:** `isControlFrame` and `parseClientFrame` in `src/frame.ts`, and `reply` in `src/server.ts`
+
+## Step 8: Reassemble fragmented messages
+
+**The need:** A client doesn't have to send a message in one frame. It can split it into fragments, for example when it starts sending before it knows the full length. Until now, the server echoed the first fragment as if it were the whole message and dropped the rest.
+
+**What we did:** We wrote a message assembler that joins the fragments and hands back whole messages. The server echoes a message only once its last fragment has arrived. Pings that arrive between fragments are answered straight away.
+
+```
+01 83 ... "Hel"   FIN=0, text          → partial, wait
+89 84 ... "ping"  FIN=1, ping          → answer with a pong now
+80 82 ... "lo"    FIN=1, continuation  → complete: echo "Hello" as one text frame
+```
+
+**Why we did it this way:**
+- The message's opcode comes from the first fragment. Continuation frames have opcode 0x0, so the assembler remembers whether the message is text or binary.
+- Control frames bypass the assembler. They can arrive in the middle of a message, and a client waiting for a pong shouldn't have to wait for a large message to finish.
+- Only one message can be in progress at a time. A continuation frame with no message to continue, or a new text or binary frame before the last fragment, breaks the RFC's rules, so we close the connection.
+- The 16 MiB limit now applies to the whole message too. Otherwise a client could get around the per-frame limit by sending small fragments forever.
+- We now also reject unknown opcodes, such as 0x3. Before this step the server ignored them, but the assembler would have treated one as the start of a message and echoed it.
+- Like the frame parser, the assembler knows nothing about sockets. It takes a header and a payload and returns `partial`, `complete` or `rejected`, so it is tested without a network.
+
+**Not done yet:** We don't check that text messages are valid UTF-8 (Step 9), and the RSV bits aren't checked. Errors still close the TCP connection without a close frame (Step 10).
+
+**Where:** `createMessageAssembler` in `src/message.ts`, the opcode check in `src/frame.ts`, and `readFrames` in `src/server.ts`
